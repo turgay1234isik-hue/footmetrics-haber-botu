@@ -78,6 +78,7 @@ async function syncSuperLig() {
     return;
   }
   const data = await res.json();
+  console.log('API-Football yanıtı:', JSON.stringify(data.errors || data.results));
   const table = data.response?.[0]?.league?.standings?.[0] || [];
   const rows = table.map(row => ({
     league: 'Süper Lig',
