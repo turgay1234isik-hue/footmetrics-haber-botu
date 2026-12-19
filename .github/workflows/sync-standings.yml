@@ -2,9 +2,7 @@ name: Sync Standings
 
 on:
   schedule:
-    # TR 13:30 -> UTC 10:30
     - cron: '30 10 * * *'
-    # TR 00:15 -> UTC 21:15
     - cron: '15 21 * * *'
   workflow_dispatch:
 
@@ -17,7 +15,7 @@ jobs:
         with:
           node-version: '20'
       - run: node sync-football.js
-       env:
+        env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           FOOTBALL_DATA_KEY: ${{ secrets.FOOTBALL_DATA_KEY }}
