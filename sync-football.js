@@ -7,12 +7,36 @@ const FOOTBALL_DATA_KEY = process.env.FOOTBALL_DATA_KEY;
 const API_FOOTBALL_KEY = process.env.API_FOOTBALL_KEY;
 
 const SEASON = 2026; // 2026/27 sezonu
-
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function upsertStandings(rows) {
+// Çalıştırma modu: "node sync-football.js --live" verilirse SADECE canlı skor çeker (1 istek)
+const IS_LIVE_ONLY = process.argv.includes('--live');
+
+// Canlı skorlarda takip edilecek API-Football lig ID'leri (tek istekte filtrelenir)
+const LIVE_LEAGUE_IDS = new Set([
+  203, // Süper Lig
+  204, // 1. Lig
+  3,   // Avrupa Ligi
+  848, // Konferans Ligi
+  144, // Belçika Pro League
+  179, // İskoçya Premiership
+  218, // Avusturya Bundesliga
+  207, // İsviçre Süper Ligi
+  39,  // Premier League
+  40,  // Championship
+  140, // La Liga
+  135, // Serie A
+  78,  // Bundesliga
+  61,  // Ligue 1
+  88,  // Eredivisie
+  94,  // Primeira Liga
+  2,   // Şampiyonlar Ligi
+  71   // Brezilya Serie A
+]);
+
+async function upsertTable(tableName, conflictCol, rows) {
   if (!rows.length) return;
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/standings?on_conflict=league,team`, {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${tableName}?on_conflict=${conflictCol}`, {
     method: 'POST',
     headers: {
       'apikey': SUPABASE_SERVICE_KEY,
@@ -25,10 +49,49 @@ async function upsertStandings(rows) {
 
   if (!res.ok) {
     const errText = await res.text();
-    console.error('Supabase yazma hatası:', res.status, errText);
+    console.error(`Supabase (${tableName}) yazma hatası:`, res.status, errText);
   } else {
-    console.log(`${rows.length} takım Supabase'e güncellendi.`);
+    console.log(`${rows.length} kayıt '${tableName}' tablosuna güncellendi.`);
   }
+}
+
+// 0. Canlı Skorlar (API-Football - TEK İSTEKTE TÜM LİGLER)
+async function syncLiveScores() {
+  const res = await fetch('https://v3.football.api-sports.io/fixtures?live=all', {
+    headers: { 'x-apisports-key': API_FOOTBALL_KEY }
+  });
+
+  if (!res.ok) {
+    console.error('Canlı skor API hatası:', res.status);
+    return;
+  }
+
+  const data = await res.json();
+  if (data.errors && Object.keys(data.errors).length > 0) {
+    console.error('Canlı skor API hatası:', JSON.stringify(data.errors));
+    return;
+  }
+
+  const fixtures = (data.response || []).filter(f => LIVE_LEAGUE_IDS.has(f.league.id));
+  if (!fixtures.length) {
+    console.log('Şu an takip edilen liglerde oynanan canlı maç yok.');
+    return;
+  }
+
+  const rows = fixtures.map(f => ({
+    fixture_id: f.fixture.id,
+    league_id: f.league.id,
+    league_name: f.league.name,
+    home_team: f.teams.home.name,
+    away_team: f.teams.away.name,
+    home_goals: f.goals.home ?? 0,
+    away_goals: f.goals.away ?? 0,
+    status_short: f.fixture.status.short,
+    elapsed: f.fixture.status.elapsed,
+    updated_at: new Date().toISOString()
+  }));
+
+  await upsertTable('live_matches', 'fixture_id', rows);
 }
 
 // 1. Football-Data.org (Ücretsiz plandaki tüm ligler)
@@ -73,15 +136,14 @@ async function syncFootballData() {
         });
       }
     }
-    // Rate limit (dakikada 10 istek) yememek için bekleme
     if (i < leagues.length - 1) {
       await sleep(6500);
     }
   }
-  await upsertStandings(allRows);
+  await upsertTable('standings', 'league,team', allRows);
 }
 
-// 2. API-Football (Süper Lig, Trendyol 1. Lig, Avrupa Ligi, Konferans Ligi vb.)
+// 2. API-Football (Eksik 8 lig puan durumu -> sadece 8 istek)
 async function syncApiFootball() {
   const leagues = [
     { id: 203, name: 'Süper Lig' },
@@ -124,15 +186,18 @@ async function syncApiFootball() {
         pts: row.points
       });
     }
-    // API-Football ücretsiz planında anlık istek sınırına takılmamak için kısa bekleme
     await sleep(1500);
   }
-  await upsertStandings(allRows);
+  await upsertTable('standings', 'league,team', allRows);
 }
 
 async function run() {
-  await syncFootballData();
-  await syncApiFootball();
+  if (IS_LIVE_ONLY) {
+    await syncLiveScores();
+  } else {
+    await syncFootballData();
+    await syncApiFootball();
+  }
 }
 
 run().catch(console.error);
