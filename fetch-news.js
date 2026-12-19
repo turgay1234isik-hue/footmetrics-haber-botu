@@ -14,6 +14,8 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+
 const RSS_FEEDS = [
   { sourceName: 'Sporx', tag: 'SPOR', url: 'https://www.sporx.com/rss/futbol.xml' },
   { sourceName: 'Sporx', tag: 'TRANSFER', url: 'https://www.sporx.com/rss/transfer.xml' },
@@ -40,6 +42,8 @@ const MOTORSPORT_KEYWORDS = /formula 1|\bf1\b|motogp|grand prix|verstappen|hamil
 const ESPORTS_KEYWORDS = /espor|e-spor|valorant|league of legends|cs2|counter-strike/i;
 const SUPERLIG_KEYWORDS = /süper lig|galatasaray|fenerbahçe|beşiktaş|trabzonspor|başakşehir|konyaspor|samsunspor|göztepe|eyüpspor|antalyaspor|kasımpaşa|alanyaspor/i;
 const NON_SPORTS_JUNK = /otoyolu|trafik|belediye|seyahat|adası|turizm|deprem|hava durumu|emekli maaşı|asgari ücret|dolar|altın fiyatı|ekonomi|seçim/i;
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 function decodeHtml(str) {
   const entities = {
@@ -70,22 +74,18 @@ function cleanArticleText(text) {
     .trim();
 }
 
-// JSON-LD içindeki articleBody alanını bulur (en temiz tam metin kaynağı)
 function extractJsonLdBody(html) {
   const scripts = [...html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
   for (const s of scripts) {
     try {
-      const raw = s[1].trim();
-      const data = JSON.parse(raw);
+      const data = JSON.parse(s[1].trim());
       const items = Array.isArray(data) ? data : (data['@graph'] ? data['@graph'] : [data]);
       for (const item of items) {
         if (item && typeof item.articleBody === 'string' && item.articleBody.length > 300) {
           return cleanArticleText(decodeHtml(item.articleBody));
         }
       }
-    } catch (_) {
-      // JSON parse hatası olursa diğer script'e geç
-    }
+    } catch (_) {}
   }
   return '';
 }
@@ -132,6 +132,49 @@ async function cleanupOldNews(maxDays = 20) {
   else console.log(`${oldIds.length} adet eski haber (>${maxDays} gün) silindi.`);
 }
 
+async function rewriteWithGemini(title, rawText) {
+  if (!GEMINI_API_KEY) return rawText;
+
+  const prompt = `Sen tarafsız bir spor editörüsün. Aşağıdaki spor haberini yeniden yaz.
+
+KESİN KURALLAR:
+1. Hiçbir yorum, tahmin, analiz veya haberde olmayan ek bilgi ekleme.
+2. Tüm isimleri, kulüpleri, skorları, sayıları ve tarihleri %100 doğru koru.
+3. Haber içinde geçen muhabir, gazeteci, ajans (AA, İHA, DHA vb.) ve yayınlayan site/kanal adlarını ("A Spor'un haberine göre" vb.) tamamen çıkar.
+4. Sadece mevcut bilgileri daha akıcı ve sade bir Türkçe ile cümle yapılarını değiştirerek yeniden kur.
+5. Çıktıyı giriş, gelişme ve sonuç düzeninde 3-4 paragraf olarak yaz. Markdown başlığı (#) veya ekstra açıklama ekleme.
+
+Başlık: ${title}
+Haber Metni:
+${rawText}`;
+
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.2 }
+        })
+      }
+    );
+
+    if (!res.ok) {
+      console.warn('Gemini API hatası:', res.status);
+      return rawText;
+    }
+
+    const data = await res.json();
+    const rewritten = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+    return rewritten && rewritten.length > 200 ? rewritten : rawText;
+  } catch (err) {
+    console.warn('Gemini isteği başarısız:', err.message);
+    return rawText;
+  }
+}
+
 async function fetchArticleDetails(url) {
   if (!url) return { fullText: '', imageUrl: '' };
   try {
@@ -150,16 +193,13 @@ async function fetchArticleDetails(url) {
     if (!res.ok) return { fullText: '', imageUrl: '' };
 
     const html = await res.text();
-
     const ogMatch =
       html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
       html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
     const imageUrl = ogMatch ? decodeHtml(ogMatch[1]) : '';
 
-    // 1. Önce JSON-LD articleBody dene (en temiz ve tam metin)
     let fullText = extractJsonLdBody(html);
 
-    // 2. JSON-LD yoksa klasik HTML <p> etiketlerini tara
     if (!fullText || fullText.length < 350) {
       const articleMatch =
         html.match(/<div[^>]+itemprop=["']articleBody["'][^>]*>([\s\S]*?)<\/div>/i) ||
@@ -195,7 +235,7 @@ async function run() {
       continue;
     }
 
-    const latestItems = (feed.items || []).slice(0, 4);
+    const latestItems = (feed.items || []).slice(0, 3);
 
     for (const item of latestItems) {
       const title = stripTags(item.title || '').replace(/\s+-\s+[^-]+$/, '').trim();
@@ -215,8 +255,6 @@ async function run() {
       const link = item.link || '';
       const { fullText, imageUrl } = await fetchArticleDetails(link);
 
-      // Sadece gerçekten TAM METİN (en az 400 karakter) çekilebilen haberleri ekle!
-      // 2 cümlelik yarım özetleri veritabanına sokma.
       if (!fullText || fullText.length < 400) {
         console.log(`Atlandı (tam metin alınamadı - ${source.sourceName}):`, title);
         continue;
@@ -224,15 +262,17 @@ async function run() {
 
       if (NON_SPORTS_JUNK.test(fullText)) continue;
 
-      const tag = detectTag(source.tag, title, fullText);
+      // Haberi yorum katmadan, muhabir/site adını temizleyerek özgünleştir
+      const cleanBody = await rewriteWithGemini(title, fullText);
+      const tag = detectTag(source.tag, title, cleanBody);
       const date = new Date(item.pubDate || Date.now()).toLocaleDateString('tr-TR');
 
       const fullPayload = {
         tag,
         title,
-        body: fullText,
+        body: cleanBody,
         date,
-        reporter_name: source.sourceName,
+        reporter_name: null,
         image_url: imageUrl || null,
         link: link || null
       };
@@ -241,13 +281,16 @@ async function run() {
 
       if (error && /column|schema/i.test(error.message)) {
         const fallback = await supabase.from('news').insert([
-          { tag, title, body: fullText, date }
+          { tag, title, body: cleanBody, date }
         ]);
         error = fallback.error;
       }
 
       if (error) console.error(`Kayıt hatası (${source.sourceName}):`, error.message);
-      else console.log(`Eklendi [${source.sourceName} | ${tag} | ${fullText.length} krk]:`, title);
+      else console.log(`Eklendi [${tag} | ${cleanBody.length} krk]:`, title);
+
+      // Ücretsiz API hız sınırına takılmamak için 4 saniye bekle
+      await sleep(4000);
     }
   }
 
