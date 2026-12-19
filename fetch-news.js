@@ -34,6 +34,9 @@ const RSS_FEEDS = [
   { sourceName: 'Yeni Şafak Spor', tag: 'SPOR', url: 'https://www.yenisafak.com/rss?xml=spor' }
 ];
 
+const SPORTS_POSITIVE_FILTER = /maç|gol|lig|kulüp|teknik direktör|futbol|basketbol|voleybol|tenis|transfer|puan|skor|kadro|turnuva|şampiyon|forma|hakem|stadyum|penaltı|ofsayt|kırmızı kart|sarı kart|galatasaray|fenerbahçe|beşiktaş|trabzonspor|premier lig|la liga|serie a|bundesliga|uefa|fifa|euroleague|nba|formula 1|\bf1\b|motogp|atp|wta|espor|e-spor/i;
+const LIVE_STREAM_JUNK = /bein sports|\bizle\b|\bcanlı\b/i;
+
 const TRANSFER_KEYWORDS = /transfer|bonservis|sözleşme|imza|kiralık|teklif|anlaştı|kadrosuna kattı|gündeminde|ayrılık|bonservisi/i;
 const BASKETBALL_KEYWORDS = /basketbol|euroleague|nba|potanın|bsl|fenerbahçe beko|anadolu efes/i;
 const VOLLEYBALL_KEYWORDS = /voleybol|sultanlar ligi|efeler ligi|filenin sultanları|filenin efeleri/i;
@@ -41,7 +44,6 @@ const TENNIS_KEYWORDS = /tenis|wimbledon|roland garros|avustralya açık|abd aç
 const MOTORSPORT_KEYWORDS = /formula 1|\bf1\b|motogp|grand prix|verstappen|hamilton|leclerc/i;
 const ESPORTS_KEYWORDS = /espor|e-spor|valorant|league of legends|cs2|counter-strike/i;
 const SUPERLIG_KEYWORDS = /süper lig|galatasaray|fenerbahçe|beşiktaş|trabzonspor|başakşehir|konyaspor|samsunspor|göztepe|eyüpspor|antalyaspor|kasımpaşa|alanyaspor/i;
-const JUNK_FILTER = /otoyolu|trafik|belediye|seyahat|adası|turizm|deprem|hava durumu|emekli maaşı|asgari ücret|dolar|altın fiyatı|ekonomi|seçim|üreme|ticareti|operasyonu|tutuklandı|mahkeme|savcılık|bein sports|\bizle\b|\bcanlı\b/i;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -173,9 +175,10 @@ async function rewriteWithGemini(title, rawText) {
   const models = await discoverGeminiModels();
   if (models.length === 0) return rawText;
 
-  const prompt = `Sen tarafsız bir spor editörüsün. Aşağıdaki spor haberini yeniden yaz.
+  const prompt = `Sen tarafsız bir spor editörüsün. Aşağıdaki metni kontrol et ve spor haberi ise yeniden yaz.
 
 KESİN KURALLAR:
+0. Eğer bu metin bir spor haberi değilse (siyaset, ekonomi, magazin, adliye, hava durumu vb.) başka hiçbir şey yazmadan sadece NOT_SPORTS döndür.
 1. Hiçbir yorum, tahmin, analiz veya haberde olmayan ek bilgi ekleme.
 2. Tüm isimleri, kulüpleri, skorları, sayıları ve tarihleri %100 doğru koru.
 3. Haber içinde geçen muhabir, gazeteci, ajans (AA, İHA, DHA vb.) ve yayınlayan site/kanal adlarını ("A Spor'un haberine göre" vb.) tamamen çıkar.
@@ -206,7 +209,13 @@ ${rawText}`;
 
       const data = await res.json();
       const rewritten = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-      if (rewritten && rewritten.length > 200) {
+      if (!rewritten) continue;
+
+      if (/^NOT_SPORTS$/i.test(rewritten)) {
+        return 'NOT_SPORTS';
+      }
+
+      if (rewritten.length > 200) {
         discoveredModels = [
           modelCfg,
           ...models.filter(x => x.model !== modelCfg.model || x.version !== modelCfg.version)
@@ -272,6 +281,7 @@ async function fetchArticleDetails(url) {
 async function run() {
   let addedCount = 0;
   let skippedExisting = 0;
+  let skippedNonSports = 0;
 
   for (const source of RSS_FEEDS) {
     let feed;
@@ -287,9 +297,13 @@ async function run() {
     for (const item of latestItems) {
       const title = stripTags(item.title || '').replace(/\s+-\s+[^-]+$/, '').trim();
       if (!title || title.length < 10) continue;
+      if (LIVE_STREAM_JUNK.test(title)) continue;
 
       const rawSnippet = cleanArticleText(stripTags(item['content:encoded'] || item.content || item.contentSnippet || ''));
-      if (JUNK_FILTER.test(`${title} ${rawSnippet}`)) continue;
+      if (!SPORTS_POSITIVE_FILTER.test(`${title} ${rawSnippet}`)) {
+        skippedNonSports++;
+        continue;
+      }
 
       const { data: existing } = await supabase
         .from('news')
@@ -310,9 +324,18 @@ async function run() {
         continue;
       }
 
-      if (JUNK_FILTER.test(fullText)) continue;
+      if (!SPORTS_POSITIVE_FILTER.test(fullText)) {
+        skippedNonSports++;
+        continue;
+      }
 
       const cleanBody = await rewriteWithGemini(title, fullText);
+      if (cleanBody === 'NOT_SPORTS') {
+        skippedNonSports++;
+        console.log(`Atlandı (spor dışı - Gemini):`, title);
+        continue;
+      }
+
       const tag = detectTag(source.tag, title, cleanBody);
       const date = new Date(item.pubDate || Date.now()).toLocaleDateString('tr-TR');
 
@@ -345,7 +368,7 @@ async function run() {
     }
   }
 
-  console.log(`Özet: ${addedCount} yeni haber eklendi, ${skippedExisting} mevcut haber atlandı.`);
+  console.log(`Özet: ${addedCount} yeni haber eklendi, ${skippedExisting} mevcut haber atlandı, ${skippedNonSports} spor dışı atlandı.`);
   await cleanupOldNews(20);
 }
 
