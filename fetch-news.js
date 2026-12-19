@@ -148,14 +148,18 @@ async function discoverGeminiModel() {
       if (!res.ok) continue;
       const data = await res.json();
       const models = Array.isArray(data?.models) ? data.models : [];
-      const match = models.find(m =>
+
+      const validTextModels = models.filter(m =>
         Array.isArray(m.supportedGenerationMethods) &&
         m.supportedGenerationMethods.includes('generateContent') &&
-        /gemini.*flash/i.test(m.name || '')
-      ) || models.find(m =>
-        Array.isArray(m.supportedGenerationMethods) &&
-        m.supportedGenerationMethods.includes('generateContent')
+        !/tts|audio|image|embedding|live|native|robotics|computer-use|veo|imagen/i.test(m.name || '')
       );
+
+      const match =
+        validTextModels.find(m => /gemini-2\.5-flash$/i.test((m.name || '').replace(/^models\//, ''))) ||
+        validTextModels.find(m => /gemini-2\.0-flash$/i.test((m.name || '').replace(/^models\//, ''))) ||
+        validTextModels.find(m => /gemini.*flash/i.test(m.name || '')) ||
+        validTextModels[0];
 
       if (match?.name) {
         const cleanName = match.name.replace(/^models\//, '');
@@ -339,7 +343,7 @@ async function run() {
         console.log(`Eklendi [${tag} | ${cleanBody.length} krk]:`, title);
       }
 
-      await sleep(4000);
+      await sleep(12000);
     }
   }
 
