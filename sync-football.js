@@ -8,6 +8,8 @@ const API_FOOTBALL_KEY = process.env.API_FOOTBALL_KEY;
 
 const SEASON = 2026; // 2026/27 sezonu
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function upsertStandings(rows) {
   if (!rows.length) return;
   const res = await fetch(`${SUPABASE_URL}/rest/v1/standings?on_conflict=league,team`, {
@@ -29,75 +31,108 @@ async function upsertStandings(rows) {
   }
 }
 
-// 1. Football-Data.org (5 Büyük Lig)
+// 1. Football-Data.org (Ücretsiz plandaki tüm ligler)
 async function syncFootballData() {
   const leagues = [
     { code: 'PL', name: 'Premier League' },
+    { code: 'ELC', name: 'Championship' },
     { code: 'PD', name: 'La Liga' },
     { code: 'SA', name: 'Serie A' },
     { code: 'BL1', name: 'Bundesliga' },
-    { code: 'FL1', name: 'Ligue 1' }
+    { code: 'FL1', name: 'Ligue 1' },
+    { code: 'DED', name: 'Eredivisie' },
+    { code: 'PPL', name: 'Primeira Liga' },
+    { code: 'CL', name: 'Şampiyonlar Ligi' },
+    { code: 'BSA', name: 'Brezilya Serie A' }
   ];
 
   const allRows = [];
-  for (const l of leagues) {
+  for (let i = 0; i < leagues.length; i++) {
+    const l = leagues[i];
     const res = await fetch(`https://api.football-data.org/v4/competitions/${l.code}/standings`, {
       headers: { 'X-Auth-Token': FOOTBALL_DATA_KEY }
     });
     if (!res.ok) {
-      console.error(`${l.name} hatası:`, res.status);
-      continue;
+      console.error(`${l.name} (${l.code}) hatası:`, res.status);
+    } else {
+      const data = await res.json();
+      const table = data.standings?.[0]?.table || [];
+      console.log(`${l.name}: ${table.length} takım çekildi.`);
+      for (const row of table) {
+        allRows.push({
+          league: l.name,
+          team: row.team.name,
+          played: row.playedGames,
+          won: row.won,
+          drawn: row.draw,
+          lost: row.lost,
+          gf: row.goalsFor,
+          ga: row.goalsAgainst,
+          gd: row.goalDifference,
+          pts: row.points
+        });
+      }
     }
-    const data = await res.json();
-    const table = data.standings?.[0]?.table || [];
-    for (const row of table) {
-      allRows.push({
-        league: l.name,
-        team: row.team.name,
-        played: row.playedGames,
-        won: row.won,
-        drawn: row.draw,
-        lost: row.lost,
-        gf: row.goalsFor,
-        ga: row.goalsAgainst,
-        gd: row.goalDifference,
-        pts: row.points
-      });
+    // Rate limit (dakikada 10 istek) yememek için bekleme
+    if (i < leagues.length - 1) {
+      await sleep(6500);
     }
   }
   await upsertStandings(allRows);
 }
 
-// 2. API-Football (Süper Lig = 203)
-async function syncSuperLig() {
-  const res = await fetch(`https://v3.football.api-sports.io/standings?league=203&season=${SEASON}`, {
-    headers: { 'x-apisports-key': API_FOOTBALL_KEY }
-  });
-  if (!res.ok) {
-    console.error('Süper Lig (API-Football) hatası:', res.status);
-    return;
+// 2. API-Football (Süper Lig, Trendyol 1. Lig, Avrupa Ligi, Konferans Ligi vb.)
+async function syncApiFootball() {
+  const leagues = [
+    { id: 203, name: 'Süper Lig' },
+    { id: 204, name: '1. Lig' },
+    { id: 3,   name: 'Avrupa Ligi' },
+    { id: 848, name: 'Konferans Ligi' },
+    { id: 144, name: 'Belçika Pro League' },
+    { id: 179, name: 'İskoçya Premiership' },
+    { id: 218, name: 'Avusturya Bundesliga' },
+    { id: 207, name: 'İsviçre Süper Ligi' }
+  ];
+
+  const allRows = [];
+  for (const l of leagues) {
+    const res = await fetch(`https://v3.football.api-sports.io/standings?league=${l.id}&season=${SEASON}`, {
+      headers: { 'x-apisports-key': API_FOOTBALL_KEY }
+    });
+    if (!res.ok) {
+      console.error(`${l.name} (API-Football) hatası:`, res.status);
+      continue;
+    }
+    const data = await res.json();
+    if (data.errors && Object.keys(data.errors).length > 0) {
+      console.error(`${l.name} API hatası:`, JSON.stringify(data.errors));
+      continue;
+    }
+    const table = data.response?.[0]?.league?.standings?.[0] || [];
+    console.log(`${l.name}: ${table.length} takım çekildi.`);
+    for (const row of table) {
+      allRows.push({
+        league: l.name,
+        team: row.team.name,
+        played: row.all.played,
+        won: row.all.win,
+        drawn: row.all.draw,
+        lost: row.all.lose,
+        gf: row.all.goals.for,
+        ga: row.all.goals.against,
+        gd: row.goalsDiff,
+        pts: row.points
+      });
+    }
+    // API-Football ücretsiz planında anlık istek sınırına takılmamak için kısa bekleme
+    await sleep(1500);
   }
-  const data = await res.json();
-  console.log('API-Football yanıtı:', JSON.stringify(data.errors || data.results));
-  const table = data.response?.[0]?.league?.standings?.[0] || [];
-  const rows = table.map(row => ({
-    league: 'Süper Lig',
-    team: row.team.name,
-    played: row.all.played,
-    won: row.all.win,
-    drawn: row.all.draw,
-    lost: row.all.lose,
-    gf: row.all.goals.for,
-    ga: row.all.goals.against,
-    gd: row.goalsDiff,
-    pts: row.points
-  }));
-  await upsertStandings(rows);
+  await upsertStandings(allRows);
 }
 
 async function run() {
   await syncFootballData();
-  await syncSuperLig();
+  await syncApiFootball();
 }
 
 run().catch(console.error);
