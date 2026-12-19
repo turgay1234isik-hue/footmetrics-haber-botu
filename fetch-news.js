@@ -41,14 +41,7 @@ const TENNIS_KEYWORDS = /tenis|wimbledon|roland garros|avustralya açık|abd aç
 const MOTORSPORT_KEYWORDS = /formula 1|\bf1\b|motogp|grand prix|verstappen|hamilton|leclerc/i;
 const ESPORTS_KEYWORDS = /espor|e-spor|valorant|league of legends|cs2|counter-strike/i;
 const SUPERLIG_KEYWORDS = /süper lig|galatasaray|fenerbahçe|beşiktaş|trabzonspor|başakşehir|konyaspor|samsunspor|göztepe|eyüpspor|antalyaspor|kasımpaşa|alanyaspor/i;
-const NON_SPORTS_JUNK = /otoyolu|trafik|belediye|seyahat|adası|turizm|deprem|hava durumu|emekli maaşı|asgari ücret|dolar|altın fiyatı|ekonomi|seçim|üreme|ticareti|operasyonu|tutuklandı|mahkeme|savcılık/i;
-
-const GEMINI_MODELS = [
-  { version: 'v1beta', model: 'gemini-2.5-flash' },
-  { version: 'v1beta', model: 'gemini-2.0-flash' },
-  { version: 'v1', model: 'gemini-2.5-flash' },
-  { version: 'v1', model: 'gemini-1.5-flash' }
-];
+const JUNK_FILTER = /otoyolu|trafik|belediye|seyahat|adası|turizm|deprem|hava durumu|emekli maaşı|asgari ücret|dolar|altın fiyatı|ekonomi|seçim|üreme|ticareti|operasyonu|tutuklandı|mahkeme|savcılık|bein sports|\bizle\b|\bcanlı\b/i;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -66,6 +59,7 @@ function decodeHtml(str) {
 
 function stripTags(html) {
   return decodeHtml(String(html || '').replace(/<[^>]+>/g, ' '))
+    .replace(/([.!?])([A-ZÇĞİÖŞÜ])/g, '$1 $2')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -77,6 +71,7 @@ function cleanArticleText(text) {
     .replace(/Devamı için tıklayınız\.?/gi, '')
     .replace(/Önceki haber[\s\S]*$/gi, '')
     .replace(/Sonraki haber[\s\S]*$/gi, '')
+    .replace(/([.!?])([A-ZÇĞİÖŞÜ])/g, '$1 $2')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -139,10 +134,47 @@ async function cleanupOldNews(maxDays = 20) {
   else console.log(`${oldIds.length} adet eski haber (>${maxDays} gün) silindi.`);
 }
 
-let activeGeminiEndpoint = null;
+let discoveredModel = null;
+let discoveryAttempted = false;
+
+async function discoverGeminiModel() {
+  if (discoveryAttempted) return discoveredModel;
+  discoveryAttempted = true;
+  if (!GEMINI_API_KEY) return null;
+
+  for (const version of ['v1beta', 'v1']) {
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/${version}/models?key=${GEMINI_API_KEY}`);
+      if (!res.ok) continue;
+      const data = await res.json();
+      const models = Array.isArray(data?.models) ? data.models : [];
+      const match = models.find(m =>
+        Array.isArray(m.supportedGenerationMethods) &&
+        m.supportedGenerationMethods.includes('generateContent') &&
+        /gemini.*flash/i.test(m.name || '')
+      ) || models.find(m =>
+        Array.isArray(m.supportedGenerationMethods) &&
+        m.supportedGenerationMethods.includes('generateContent')
+      );
+
+      if (match?.name) {
+        const cleanName = match.name.replace(/^models\//, '');
+        discoveredModel = { version, model: cleanName };
+        console.log(`Gemini modeli keşfedildi: ${version}/${cleanName}`);
+        return discoveredModel;
+      }
+    } catch (_) {}
+  }
+
+  console.warn('Gemini model keşfi başarısız (API anahtarı veya erişim kontrol edilmeli).');
+  return null;
+}
 
 async function rewriteWithGemini(title, rawText) {
   if (!GEMINI_API_KEY) return rawText;
+
+  const modelCfg = await discoverGeminiModel();
+  if (!modelCfg) return rawText;
 
   const prompt = `Sen tarafsız bir spor editörüsün. Aşağıdaki spor haberini yeniden yaz.
 
@@ -150,53 +182,39 @@ KESİN KURALLAR:
 1. Hiçbir yorum, tahmin, analiz veya haberde olmayan ek bilgi ekleme.
 2. Tüm isimleri, kulüpleri, skorları, sayıları ve tarihleri %100 doğru koru.
 3. Haber içinde geçen muhabir, gazeteci, ajans (AA, İHA, DHA vb.) ve yayınlayan site/kanal adlarını ("A Spor'un haberine göre" vb.) tamamen çıkar.
-4. Sadece mevcut bilgileri daha akıcı ve sade bir Türkçe ile cümle yapılarını değiştirerek yeniden kur.
-5. Çıktıyı giriş, gelişme ve sonuç düzeninde 3-4 paragraf olarak yaz. Markdown başlığı (#) veya ekstra açıklama ekleme.
+4. Haber metnindeki zaman kipini olgulara uygun tut; maç bitmiş veya ertelenmişse "devam ediyor" gibi anlık ifadeleri haber diline çevir.
+5. Cümle sonlarından sonra boşluk bırak; giriş, gelişme ve sonuç düzeninde 3-4 paragraf yaz. Markdown başlığı (#) ekleme.
 
 Başlık: ${title}
 Haber Metni:
 ${rawText}`;
 
-  const candidates = activeGeminiEndpoint
-    ? [activeGeminiEndpoint, ...GEMINI_MODELS.filter(m => m.model !== activeGeminiEndpoint.model || m.version !== activeGeminiEndpoint.version)]
-    : GEMINI_MODELS;
+  const url = `https://generativelanguage.googleapis.com/${modelCfg.version}/models/${modelCfg.model}:generateContent?key=${GEMINI_API_KEY}`;
 
-  for (const cfg of candidates) {
-    const url = `https://generativelanguage.googleapis.com/${cfg.version}/models/${cfg.model}:generateContent?key=${GEMINI_API_KEY}`;
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.2 }
-        })
-      });
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.2 }
+      })
+    });
 
-      if (res.status === 404) {
-        continue;
-      }
-
-      if (!res.ok) {
-        console.warn(`Gemini API hatası (${cfg.model}): ${res.status}`);
-        return rawText;
-      }
-
-      const data = await res.json();
-      const rewritten = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-      if (rewritten && rewritten.length > 200) {
-        activeGeminiEndpoint = cfg;
-        return rewritten;
-      }
-      return rawText;
-    } catch (err) {
-      console.warn(`Gemini isteği başarısız (${cfg.model}):`, err.message);
+    if (!res.ok) {
+      console.warn(`Gemini API hatası (${modelCfg.model}): ${res.status}`);
       return rawText;
     }
-  }
 
-  console.warn('Gemini API hatası: 404 (hiçbir model eşleşmedi, ham metin kullanıldı)');
-  return rawText;
+    const data = await res.json();
+    const rewritten = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+    if (!rewritten || rewritten.length < 200) return rawText;
+
+    return cleanArticleText(rewritten);
+  } catch (err) {
+    console.warn('Gemini isteği başarısız:', err.message);
+    return rawText;
+  }
 }
 
 async function fetchArticleDetails(url) {
@@ -269,7 +287,7 @@ async function run() {
       if (!title || title.length < 10) continue;
 
       const rawSnippet = cleanArticleText(stripTags(item['content:encoded'] || item.content || item.contentSnippet || ''));
-      if (NON_SPORTS_JUNK.test(`${title} ${rawSnippet}`)) continue;
+      if (JUNK_FILTER.test(`${title} ${rawSnippet}`)) continue;
 
       const { data: existing } = await supabase
         .from('news')
@@ -290,7 +308,7 @@ async function run() {
         continue;
       }
 
-      if (NON_SPORTS_JUNK.test(fullText)) continue;
+      if (JUNK_FILTER.test(fullText)) continue;
 
       const cleanBody = await rewriteWithGemini(title, fullText);
       const tag = detectTag(source.tag, title, cleanBody);
