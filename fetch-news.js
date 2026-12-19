@@ -2,9 +2,9 @@ const Parser = require('rss-parser');
 const { createClient } = require('@supabase/supabase-js');
 
 const parser = new Parser({
-  timeout: 5000,
+  timeout: 7000,
   headers: {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
     'Accept': 'application/rss+xml, application/xml, text/xml, */*'
   }
 });
@@ -14,7 +14,6 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
-// Spora dair tüm branşları ve transferleri kapsayan doğrudan RSS kaynakları
 const RSS_FEEDS = [
   { sourceName: 'Sporx', tag: 'SPOR', url: 'https://www.sporx.com/rss/futbol.xml' },
   { sourceName: 'Sporx', tag: 'TRANSFER', url: 'https://www.sporx.com/rss/transfer.xml' },
@@ -40,21 +39,55 @@ const TENNIS_KEYWORDS = /tenis|wimbledon|roland garros|avustralya açık|abd aç
 const MOTORSPORT_KEYWORDS = /formula 1|\bf1\b|motogp|grand prix|verstappen|hamilton|leclerc/i;
 const ESPORTS_KEYWORDS = /espor|e-spor|valorant|league of legends|cs2|counter-strike/i;
 const SUPERLIG_KEYWORDS = /süper lig|galatasaray|fenerbahçe|beşiktaş|trabzonspor|başakşehir|konyaspor|samsunspor|göztepe|eyüpspor|antalyaspor|kasımpaşa|alanyaspor/i;
+const NON_SPORTS_JUNK = /otoyolu|trafik|belediye|seyahat|adası|turizm|deprem|hava durumu|emekli maaşı|asgari ücret|dolar|altın fiyatı|ekonomi|seçim/i;
 
 function decodeHtml(str) {
+  const entities = {
+    '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&#x27;': "'", '&nbsp;': ' ',
+    '&ccedil;': 'ç', '&Ccedil;': 'Ç', '&ouml;': 'ö', '&Ouml;': 'Ö', '&uuml;': 'ü', '&Uuml;': 'Ü',
+    '&rsquo;': '’', '&lsquo;': '‘', '&rdquo;': '”', '&ldquo;': '“', '&hellip;': '...', '&ndash;': '-', '&mdash;': '—'
+  };
   return String(str || '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, ' ');
+    .replace(/&[a-zA-Z0-9#]+;/g, m => entities[m] || m)
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 }
 
 function stripTags(html) {
   return decodeHtml(String(html || '').replace(/<[^>]+>/g, ' '))
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function cleanArticleText(text) {
+  return String(text || '')
+    .replace(/Font Boyutu[\s\S]*?Oluşturulma Tarihi:[^\n]+/gi, '')
+    .replace(/Yazıyı Büyüt|Yazıyı Küçült|Paylaş NSosyal|Linki Kopyala|Flipboard|Whatsapp|Linkedin/gi, '')
+    .replace(/Devamı için tıklayınız\.?/gi, '')
+    .replace(/Önceki haber[\s\S]*$/gi, '')
+    .replace(/Sonraki haber[\s\S]*$/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// JSON-LD içindeki articleBody alanını bulur (en temiz tam metin kaynağı)
+function extractJsonLdBody(html) {
+  const scripts = [...html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
+  for (const s of scripts) {
+    try {
+      const raw = s[1].trim();
+      const data = JSON.parse(raw);
+      const items = Array.isArray(data) ? data : (data['@graph'] ? data['@graph'] : [data]);
+      for (const item of items) {
+        if (item && typeof item.articleBody === 'string' && item.articleBody.length > 300) {
+          return cleanArticleText(decodeHtml(item.articleBody));
+        }
+      }
+    } catch (_) {
+      // JSON parse hatası olursa diğer script'e geç
+    }
+  }
+  return '';
 }
 
 function detectTag(defaultTag, title, body) {
@@ -69,7 +102,6 @@ function detectTag(defaultTag, title, body) {
   return defaultTag || 'SPOR';
 }
 
-// dd.mm.yyyy formatındaki tarihi Date nesnesine çevirir
 function parseTrDate(dateStr) {
   const parts = String(dateStr || '').split('.');
   if (parts.length !== 3) return null;
@@ -78,16 +110,9 @@ function parseTrDate(dateStr) {
   return new Date(year, month - 1, day);
 }
 
-// 20 günden eski haberleri Supabase'den otomatik siler
 async function cleanupOldNews(maxDays = 20) {
-  const { data: rows, error } = await supabase
-    .from('news')
-    .select('id, date');
-
-  if (error || !rows || rows.length === 0) {
-    if (error) console.warn('Temizleme okuma hatası:', error.message);
-    return;
-  }
+  const { data: rows, error } = await supabase.from('news').select('id, date');
+  if (error || !rows || rows.length === 0) return;
 
   const cutoff = Date.now() - maxDays * 24 * 60 * 60 * 1000;
   const oldIds = rows
@@ -102,27 +127,22 @@ async function cleanupOldNews(maxDays = 20) {
     return;
   }
 
-  const { error: deleteError } = await supabase
-    .from('news')
-    .delete()
-    .in('id', oldIds);
-
+  const { error: deleteError } = await supabase.from('news').delete().in('id', oldIds);
   if (deleteError) console.error('Eski haber silme hatası:', deleteError.message);
   else console.log(`${oldIds.length} adet eski haber (>${maxDays} gün) silindi.`);
 }
 
-// Doğrudan haber sayfasına gidip tam metni ve kapak fotoğrafını (og:image) çeker
-// Hızlı çalışması için zaman aşımı 3 saniye olarak ayarlandı
 async function fetchArticleDetails(url) {
   if (!url) return { fullText: '', imageUrl: '' };
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
+    const timer = setTimeout(() => controller.abort(), 7000);
     const res = await fetch(url, {
       redirect: 'follow',
       signal: controller.signal,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'tr-TR,tr;q=0.9'
       }
     });
@@ -136,18 +156,29 @@ async function fetchArticleDetails(url) {
       html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
     const imageUrl = ogMatch ? decodeHtml(ogMatch[1]) : '';
 
-    const articleMatch = html.match(/<article[^>]*>([\s\S]*?)<\/article>/i);
-    const scope = articleMatch ? articleMatch[1] : html;
-    const pMatches = [...scope.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)];
+    // 1. Önce JSON-LD articleBody dene (en temiz ve tam metin)
+    let fullText = extractJsonLdBody(html);
 
-    const paragraphs = pMatches
-      .map(m => stripTags(m[1]))
-      .filter(text =>
-        text.length > 45 &&
-        !/çerez|cookie|gizlilik|abone ol|tüm hakları saklıdır|bildirimleri aç|reklam|uygulamamızı indirin/i.test(text)
-      );
+    // 2. JSON-LD yoksa klasik HTML <p> etiketlerini tara
+    if (!fullText || fullText.length < 350) {
+      const articleMatch =
+        html.match(/<div[^>]+itemprop=["']articleBody["'][^>]*>([\s\S]*?)<\/div>/i) ||
+        html.match(/<article[^>]*>([\s\S]*?)<\/article>/i) ||
+        html.match(/<main[^>]*>([\s\S]*?)<\/main>/i);
+      const scope = articleMatch ? articleMatch[1] : html;
+      const pMatches = [...scope.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)];
 
-    const fullText = paragraphs.slice(0, 15).join('\n\n');
+      const paragraphs = pMatches
+        .map(m => cleanArticleText(stripTags(m[1])))
+        .filter(text =>
+          text.length > 55 &&
+          !/çerez|cookie|gizlilik|abone ol|tüm hakları saklıdır|bildirimleri aç|reklam|uygulamamızı indirin|font boyutu|paylaş|linki kopyala/i.test(text)
+        );
+
+      const pText = paragraphs.slice(0, 20).join('\n\n');
+      if (pText.length > fullText.length) fullText = pText;
+    }
+
     return { fullText, imageUrl };
   } catch (_) {
     return { fullText: '', imageUrl: '' };
@@ -164,12 +195,14 @@ async function run() {
       continue;
     }
 
-    // Her kaynaktan en güncel 3 haberi al (hızlı ve dengeli akış için)
-    const latestItems = (feed.items || []).slice(0, 3);
+    const latestItems = (feed.items || []).slice(0, 4);
 
     for (const item of latestItems) {
       const title = stripTags(item.title || '').replace(/\s+-\s+[^-]+$/, '').trim();
       if (!title || title.length < 10) continue;
+
+      const rawSnippet = cleanArticleText(stripTags(item['content:encoded'] || item.content || item.contentSnippet || ''));
+      if (NON_SPORTS_JUNK.test(`${title} ${rawSnippet}`)) continue;
 
       const { data: existing } = await supabase
         .from('news')
@@ -180,17 +213,24 @@ async function run() {
       if (existing) continue;
 
       const link = item.link || '';
-      const rawSnippet = stripTags(item['content:encoded'] || item.content || item.contentSnippet || '');
       const { fullText, imageUrl } = await fetchArticleDetails(link);
 
-      const body = fullText || rawSnippet || 'Detaylar ve güncel gelişmeler için haberi inceleyin.';
-      const tag = detectTag(source.tag, title, body);
+      // Sadece gerçekten TAM METİN (en az 400 karakter) çekilebilen haberleri ekle!
+      // 2 cümlelik yarım özetleri veritabanına sokma.
+      if (!fullText || fullText.length < 400) {
+        console.log(`Atlandı (tam metin alınamadı - ${source.sourceName}):`, title);
+        continue;
+      }
+
+      if (NON_SPORTS_JUNK.test(fullText)) continue;
+
+      const tag = detectTag(source.tag, title, fullText);
       const date = new Date(item.pubDate || Date.now()).toLocaleDateString('tr-TR');
 
       const fullPayload = {
         tag,
         title,
-        body,
+        body: fullText,
         date,
         reporter_name: source.sourceName,
         image_url: imageUrl || null,
@@ -201,17 +241,16 @@ async function run() {
 
       if (error && /column|schema/i.test(error.message)) {
         const fallback = await supabase.from('news').insert([
-          { tag, title, body, date }
+          { tag, title, body: fullText, date }
         ]);
         error = fallback.error;
       }
 
       if (error) console.error(`Kayıt hatası (${source.sourceName}):`, error.message);
-      else console.log(`Eklendi [${source.sourceName} | ${tag}]:`, title);
+      else console.log(`Eklendi [${source.sourceName} | ${tag} | ${fullText.length} krk]:`, title);
     }
   }
 
-  // Tüm haberler eklendikten sonra 20 günden eski olanları temizle
   await cleanupOldNews(20);
 }
 
