@@ -2,9 +2,9 @@ name: Sync Standings
 
 on:
   schedule:
-    # TR 13:30 -> UTC 10:30 (8 istek)
+    # TR 13:30 -> UTC 10:30
     - cron: '30 10 * * *'
-    # TR 00:15 -> UTC 21:15 (8 istek)
+    # TR 00:15 -> UTC 21:15
     - cron: '15 21 * * *'
   workflow_dispatch:
 
@@ -21,4 +21,3 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           FOOTBALL_DATA_KEY: ${{ secrets.FOOTBALL_DATA_KEY }}
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
