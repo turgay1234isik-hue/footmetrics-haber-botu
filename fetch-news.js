@@ -41,7 +41,14 @@ const TENNIS_KEYWORDS = /tenis|wimbledon|roland garros|avustralya açık|abd aç
 const MOTORSPORT_KEYWORDS = /formula 1|\bf1\b|motogp|grand prix|verstappen|hamilton|leclerc/i;
 const ESPORTS_KEYWORDS = /espor|e-spor|valorant|league of legends|cs2|counter-strike/i;
 const SUPERLIG_KEYWORDS = /süper lig|galatasaray|fenerbahçe|beşiktaş|trabzonspor|başakşehir|konyaspor|samsunspor|göztepe|eyüpspor|antalyaspor|kasımpaşa|alanyaspor/i;
-const NON_SPORTS_JUNK = /otoyolu|trafik|belediye|seyahat|adası|turizm|deprem|hava durumu|emekli maaşı|asgari ücret|dolar|altın fiyatı|ekonomi|seçim/i;
+const NON_SPORTS_JUNK = /otoyolu|trafik|belediye|seyahat|adası|turizm|deprem|hava durumu|emekli maaşı|asgari ücret|dolar|altın fiyatı|ekonomi|seçim|üreme|ticareti|operasyonu|tutuklandı|mahkeme|savcılık/i;
+
+const GEMINI_MODELS = [
+  { version: 'v1beta', model: 'gemini-2.5-flash' },
+  { version: 'v1beta', model: 'gemini-2.0-flash' },
+  { version: 'v1', model: 'gemini-2.5-flash' },
+  { version: 'v1', model: 'gemini-1.5-flash' }
+];
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -132,6 +139,8 @@ async function cleanupOldNews(maxDays = 20) {
   else console.log(`${oldIds.length} adet eski haber (>${maxDays} gün) silindi.`);
 }
 
+let activeGeminiEndpoint = null;
+
 async function rewriteWithGemini(title, rawText) {
   if (!GEMINI_API_KEY) return rawText;
 
@@ -148,31 +157,46 @@ Başlık: ${title}
 Haber Metni:
 ${rawText}`;
 
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`,
-      {
+  const candidates = activeGeminiEndpoint
+    ? [activeGeminiEndpoint, ...GEMINI_MODELS.filter(m => m.model !== activeGeminiEndpoint.model || m.version !== activeGeminiEndpoint.version)]
+    : GEMINI_MODELS;
+
+  for (const cfg of candidates) {
+    const url = `https://generativelanguage.googleapis.com/${cfg.version}/models/${cfg.model}:generateContent?key=${GEMINI_API_KEY}`;
+    try {
+      const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig: { temperature: 0.2 }
         })
-      }
-    );
+      });
 
-    if (!res.ok) {
-      console.warn('Gemini API hatası:', res.status);
+      if (res.status === 404) {
+        continue;
+      }
+
+      if (!res.ok) {
+        console.warn(`Gemini API hatası (${cfg.model}): ${res.status}`);
+        return rawText;
+      }
+
+      const data = await res.json();
+      const rewritten = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (rewritten && rewritten.length > 200) {
+        activeGeminiEndpoint = cfg;
+        return rewritten;
+      }
+      return rawText;
+    } catch (err) {
+      console.warn(`Gemini isteği başarısız (${cfg.model}):`, err.message);
       return rawText;
     }
-
-    const data = await res.json();
-    const rewritten = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-    return rewritten && rewritten.length > 200 ? rewritten : rawText;
-  } catch (err) {
-    console.warn('Gemini isteği başarısız:', err.message);
-    return rawText;
   }
+
+  console.warn('Gemini API hatası: 404 (hiçbir model eşleşmedi, ham metin kullanıldı)');
+  return rawText;
 }
 
 async function fetchArticleDetails(url) {
@@ -226,6 +250,9 @@ async function fetchArticleDetails(url) {
 }
 
 async function run() {
+  let addedCount = 0;
+  let skippedExisting = 0;
+
   for (const source of RSS_FEEDS) {
     let feed;
     try {
@@ -250,7 +277,10 @@ async function run() {
         .eq('title', title)
         .maybeSingle();
 
-      if (existing) continue;
+      if (existing) {
+        skippedExisting++;
+        continue;
+      }
 
       const link = item.link || '';
       const { fullText, imageUrl } = await fetchArticleDetails(link);
@@ -262,7 +292,6 @@ async function run() {
 
       if (NON_SPORTS_JUNK.test(fullText)) continue;
 
-      // Haberi yorum katmadan, muhabir/site adını temizleyerek özgünleştir
       const cleanBody = await rewriteWithGemini(title, fullText);
       const tag = detectTag(source.tag, title, cleanBody);
       const date = new Date(item.pubDate || Date.now()).toLocaleDateString('tr-TR');
@@ -287,13 +316,16 @@ async function run() {
       }
 
       if (error) console.error(`Kayıt hatası (${source.sourceName}):`, error.message);
-      else console.log(`Eklendi [${tag} | ${cleanBody.length} krk]:`, title);
+      else {
+        addedCount++;
+        console.log(`Eklendi [${tag} | ${cleanBody.length} krk]:`, title);
+      }
 
-      // Ücretsiz API hız sınırına takılmamak için 4 saniye bekle
       await sleep(4000);
     }
   }
 
+  console.log(`Özet: ${addedCount} yeni haber eklendi, ${skippedExisting} mevcut haber atlandı.`);
   await cleanupOldNews(20);
 }
 
