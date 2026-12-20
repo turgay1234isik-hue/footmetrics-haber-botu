@@ -51,7 +51,7 @@ async function upsertPlayers(rows) {
   }
 }
 
-// Football-Data.org (Ücretsiz plandaki tüm ligler)
+// Football-Data.org (Ücretsiz plandaki tüm ligler ve turnuvalar)
 async function syncFootballData() {
   const leagues = [
     { code: 'PL', name: 'Premier League' },
@@ -63,7 +63,9 @@ async function syncFootballData() {
     { code: 'DED', name: 'Eredivisie' },
     { code: 'PPL', name: 'Primeira Liga' },
     { code: 'CL', name: 'Şampiyonlar Ligi' },
-    { code: 'BSA', name: 'Brezilya Serie A' }
+    { code: 'BSA', name: 'Brezilya Serie A' },
+    { code: 'EC', name: 'Avrupa Şampiyonası' },
+    { code: 'WC', name: 'FIFA Dünya Kupası' }
   ];
 
   const allStandings = [];
