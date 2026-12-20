@@ -90,6 +90,7 @@ async function syncFootballData() {
           allStandings.push({
             league: l.name,
             team: row.team.name,
+            group_name: st.group || null,
             played: row.playedGames,
             won: row.won,
             drawn: row.draw,
