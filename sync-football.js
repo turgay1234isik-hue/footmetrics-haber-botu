@@ -7,6 +7,7 @@ const FOOTBALL_DATA_KEY = process.env.FOOTBALL_DATA_KEY;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// 1. Puan durumunu Supabase'e yaz
 async function upsertStandings(rows) {
   if (!rows.length) return;
   const res = await fetch(`${SUPABASE_URL}/rest/v1/standings?on_conflict=league,team`, {
@@ -22,9 +23,31 @@ async function upsertStandings(rows) {
 
   if (!res.ok) {
     const errText = await res.text();
-    console.error('Supabase yazma hatası:', res.status, errText);
+    console.error('Standings yazma hatası:', res.status, errText);
   } else {
-    console.log(`${rows.length} takım Supabase'e güncellendi.`);
+    console.log(`${rows.length} takım standings tablosuna güncellendi.`);
+  }
+}
+
+// 2. Oyuncuları Supabase'e yaz
+async function upsertPlayers(rows) {
+  if (!rows.length) return;
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/players?on_conflict=api_player_id`, {
+    method: 'POST',
+    headers: {
+      'apikey': SUPABASE_SERVICE_KEY,
+      'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
+      'Content-Type': 'application/json',
+      'Prefer': 'resolution=merge-duplicates'
+    },
+    body: JSON.stringify(rows)
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    console.error('Players yazma hatası:', res.status, errText);
+  } else {
+    console.log(`${rows.length} oyuncu players tablosuna güncellendi.`);
   }
 }
 
@@ -43,20 +66,25 @@ async function syncFootballData() {
     { code: 'BSA', name: 'Brezilya Serie A' }
   ];
 
-  const allRows = [];
+  const allStandings = [];
+  const playerMap = new Map(); // Aynı oyuncu (örn. CL + PL) iki kez gelmesin diye
+
   for (let i = 0; i < leagues.length; i++) {
     const l = leagues[i];
-    const res = await fetch(`https://api.football-data.org/v4/competitions/${l.code}/standings`, {
+
+    // A) Puan durumu çek
+    const resStandings = await fetch(`https://api.football-data.org/v4/competitions/${l.code}/standings`, {
       headers: { 'X-Auth-Token': FOOTBALL_DATA_KEY }
     });
-    if (!res.ok) {
-      console.error(`${l.name} (${l.code}) hatası:`, res.status);
+
+    if (!resStandings.ok) {
+      console.error(`${l.name} (${l.code}) standings hatası:`, resStandings.status);
     } else {
-      const data = await res.json();
+      const data = await resStandings.json();
       const table = data.standings?.[0]?.table || [];
       console.log(`${l.name}: ${table.length} takım çekildi.`);
       for (const row of table) {
-        allRows.push({
+        allStandings.push({
           league: l.name,
           team: row.team.name,
           played: row.playedGames,
@@ -70,11 +98,55 @@ async function syncFootballData() {
         });
       }
     }
+
+    await sleep(6500);
+
+    // B) Takım kadrolarını (oyuncuları) çek
+    const resTeams = await fetch(`https://api.football-data.org/v4/competitions/${l.code}/teams`, {
+      headers: { 'X-Auth-Token': FOOTBALL_DATA_KEY }
+    });
+
+    if (!resTeams.ok) {
+      console.error(`${l.name} (${l.code}) teams/squad hatası:`, resTeams.status);
+    } else {
+      const teamData = await resTeams.json();
+      const teams = teamData.teams || [];
+      let leaguePlayerCount = 0;
+
+      for (const team of teams) {
+        if (!Array.isArray(team.squad)) continue;
+        for (const p of team.squad) {
+          playerMap.set(p.id, {
+            api_player_id: p.id,
+            name: p.name,
+            club_api_id: team.id,
+            club_name: team.name,
+            league_code: l.code,
+            position: p.position || 'Bilinmiyor',
+            birth_date: p.dateOfBirth || null,
+            nationality: p.nationality || null,
+            updated_at: new Date().toISOString()
+          });
+          leaguePlayerCount++;
+        }
+      }
+      console.log(`${l.name}: ${leaguePlayerCount} oyuncu çekildi.`);
+    }
+
     if (i < leagues.length - 1) {
       await sleep(6500);
     }
   }
-  await upsertStandings(allRows);
+
+  // Standings ve Players verilerini Supabase'e yaz
+  await upsertStandings(allStandings);
+
+  // Binlerce oyuncuyu tek seferde göndermek yerine 500'erli paketler halinde yaz
+  const allPlayers = Array.from(playerMap.values());
+  const chunkSize = 500;
+  for (let i = 0; i < allPlayers.length; i += chunkSize) {
+    await upsertPlayers(allPlayers.slice(i, i + chunkSize));
+  }
 }
 
 syncFootballData().catch(console.error);
