@@ -82,23 +82,27 @@ async function syncFootballData() {
     if (!resStandings.ok) {
       console.error(`${l.name} (${l.code}) standings hatası:`, resStandings.status);
     } else {
-      const data = await resStandings.json();
-      const table = data.standings?.[0]?.table || [];
-      console.log(`${l.name}: ${table.length} takım çekildi.`);
-      for (const row of table) {
-        allStandings.push({
-          league: l.name,
-          team: row.team.name,
-          played: row.playedGames,
-          won: row.won,
-          drawn: row.draw,
-          lost: row.lost,
-          gf: row.goalsFor,
-          ga: row.goalsAgainst,
-          gd: row.goalDifference,
-          pts: row.points
-        });
+     const data = await resStandings.json();
+      const tables = (data.standings || []).filter(s => s.type === 'TOTAL' || !s.type);
+      let count = 0;
+      for (const st of tables) {
+        for (const row of (st.table || [])) {
+          allStandings.push({
+            league: l.name,
+            team: row.team.name,
+            played: row.playedGames,
+            won: row.won,
+            drawn: row.draw,
+            lost: row.lost,
+            gf: row.goalsFor,
+            ga: row.goalsAgainst,
+            gd: row.goalDifference,
+            pts: row.points
+          });
+          count++;
+        }
       }
+      console.log(`${l.name}: ${count} takım çekildi.`);
     }
 
     await sleep(6500);
