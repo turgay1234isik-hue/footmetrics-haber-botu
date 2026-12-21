@@ -68,6 +68,7 @@ async function syncFootballData() {
     { code: 'WC', name: 'FIFA Dünya Kupası' }
   ];
 
+  const nationalCodes = new Set(['EC', 'WC']);
   const allStandings = [];
   const playerMap = new Map(); // Aynı oyuncu (örn. CL + PL) iki kez gelmesin diye
 
@@ -82,7 +83,7 @@ async function syncFootballData() {
     if (!resStandings.ok) {
       console.error(`${l.name} (${l.code}) standings hatası:`, resStandings.status);
     } else {
-     const data = await resStandings.json();
+      const data = await resStandings.json();
       const tables = (data.standings || []).filter(s => s.type === 'TOTAL' || !s.type);
       let count = 0;
       for (const st of tables) {
@@ -123,6 +124,11 @@ async function syncFootballData() {
       for (const team of teams) {
         if (!Array.isArray(team.squad)) continue;
         for (const p of team.squad) {
+          // Milli turnuvalar (EC/WC), mevcut bir kulüp oyuncusunun bilgisini ezmesin!
+          if (nationalCodes.has(l.code) && playerMap.has(p.id)) {
+            continue;
+          }
+
           playerMap.set(p.id, {
             api_player_id: p.id,
             name: p.name,
