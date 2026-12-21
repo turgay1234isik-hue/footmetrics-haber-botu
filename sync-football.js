@@ -219,6 +219,15 @@ async function syncAllSquadsOnceDaily() {
   lastSquadSyncDate = todayStr;
 }
 
+// 7. Tüm liglerin puan durumunu günde 1 kez (veya açılışta) kesin olarak güncelle
+async function syncAllStandingsOnceDaily() {
+  console.log(`\n🏆 [${new Date().toLocaleTimeString('tr-TR')}] Tüm liglerin puan durumu güncelleniyor...`);
+  for (const l of LEAGUES) {
+    await syncLeagueStandings(l.code);
+    await sleep(MIN_DELAY_MS);
+  }
+}
+
 // Ana Akıllı Döngü
 async function startAdaptiveSync() {
   console.log('🚀 FootMetrics Akıllı Senkronizasyon (sync-football.js) başlatıldı...');
@@ -228,6 +237,7 @@ async function startAdaptiveSync() {
 
     if (lastFixtureScanDate !== todayStr) {
       await scanTodayFixtures();
+      await syncAllStandingsOnceDaily();
       await syncAllSquadsOnceDaily();
     }
 
