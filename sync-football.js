@@ -1,14 +1,21 @@
 // sync-football.js
 // Node 18+ yerleşik fetch kullanır, ekstra paket gerektirmez.
-// Akıllı Dinamik Güncelleme:
-// - Maç yoksa API'ye boşuna istek atmaz (Uyku Modu).
-// - O an aktif (canlı / başlamasına 5 dk kalmış) lig sayısına (N) göre hızı ayarlar:
-//     N = 1 -> ~7 sn | N = 3 -> ~20 sn | N = 9 -> 60 sn (dakikada max 9 istek, 429 yemez).
-// - Oyuncu kadrolarını (teams/squad) sadece günde 1 kez (veya ilk açılışta) günceller.
+// Render.com + UptimeRobot uyumlu 7/24 Akıllı Dinamik Güncelleme
+
+const http = require('http');
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY;
 const FOOTBALL_DATA_KEY = process.env.FOOTBALL_DATA_KEY;
+const PORT = process.env.PORT || 3000;
+
+// Render'ın "No open ports detected" hatasını çözen ve UptimeRobot'un ping atacağı mini sunucu
+http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('FootMetrics veri motoru aktif!');
+}).listen(PORT, () => {
+  console.log(`🌐 Render health-check sunucusu ${PORT} portunda açıldı.`);
+});
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -221,7 +228,6 @@ async function startAdaptiveSync() {
 
     if (lastFixtureScanDate !== todayStr) {
       await scanTodayFixtures();
-      // İlk açılışta ve gün döndüğünde oyuncu kadrolarını 1 kez güncelle
       await syncAllSquadsOnceDaily();
     }
 
