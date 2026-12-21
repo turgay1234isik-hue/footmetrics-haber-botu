@@ -41,10 +41,12 @@ const SAFE_REQ_PER_MIN = 9;
 const MIN_DELAY_MS = 7000;
 const PRE_MATCH_BUFFER_MS = 5 * 60 * 1000;
 const MATCH_DURATION_MS = 2.5 * 60 * 60 * 1000;
+const FIXTURE_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000; // Günde 2 kez (12 saatte bir) fikstür güncelle
 
 let todayMatchesCache = [];
-let lastFixtureScanDate = null;
+let lastFixtureScanTime = 0;
 let lastSquadSyncDate = null;
+let lastFullStandingsDate = null;
 
 // Football-Data API isteği (429 korumalı)
 async function fetchFD(endpoint) {
@@ -142,19 +144,22 @@ async function syncLeagueStandings(code) {
   await upsertStandings(rows);
 }
 
-// 4. Günde 1 kez fikstürü tara (1 istek)
-async function scanTodayFixtures() {
-  const todayStr = new Date().toISOString().slice(0, 10);
-  console.log(`\n📅 [${todayStr}] Günlük fikstür taranıyor...`);
+// 4. Dün–Bugün–Yarın (3 günlük) fikstürü tara (UTC farkından maç kaçırmaz, sadece 1 istek)
+async function scanUpcomingFixtures() {
+  const now = new Date();
+  const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-  const data = await fetchFD(`/matches?dateFrom=${todayStr}&dateTo=${todayStr}`);
+  console.log(`\n📅 [${yesterday} → ${tomorrow}] Fikstür taranıyor...`);
+
+  const data = await fetchFD(`/matches?dateFrom=${yesterday}&dateTo=${tomorrow}`);
   if (!data || !Array.isArray(data.matches)) return;
 
   todayMatchesCache = data.matches.filter((m) => LEAGUE_MAP[m.competition?.code]);
-  lastFixtureScanDate = todayStr;
+  lastFixtureScanTime = Date.now();
 
   const uniqueLeagues = [...new Set(todayMatchesCache.map((m) => m.competition.code))];
-  console.log(`🎯 Bugün maçı olan ligler (${uniqueLeagues.length}): ${uniqueLeagues.join(', ') || 'YOK (Uyku Modu)'}`);
+  console.log(`🎯 Önümüzdeki maçları olan ligler (${uniqueLeagues.length}): ${uniqueLeagues.join(', ') || 'YOK'}`);
 }
 
 // 5. O an aktif (canlı / başlamasına 5 dk kalmış) ligleri bul
@@ -219,13 +224,17 @@ async function syncAllSquadsOnceDaily() {
   lastSquadSyncDate = todayStr;
 }
 
-// 7. Tüm liglerin puan durumunu günde 1 kez (veya açılışta) kesin olarak güncelle
+// 7. Tüm liglerin puan durumunu günde 1 kez (ve açılışta) kesin olarak güncelle
 async function syncAllStandingsOnceDaily() {
+  const todayStr = new Date().toISOString().slice(0, 10);
+  if (lastFullStandingsDate === todayStr) return;
+
   console.log(`\n🏆 [${new Date().toLocaleTimeString('tr-TR')}] Tüm liglerin puan durumu güncelleniyor...`);
   for (const l of LEAGUES) {
     await syncLeagueStandings(l.code);
     await sleep(MIN_DELAY_MS);
   }
+  lastFullStandingsDate = todayStr;
 }
 
 // Ana Akıllı Döngü
@@ -233,11 +242,19 @@ async function startAdaptiveSync() {
   console.log('🚀 FootMetrics Akıllı Senkronizasyon (sync-football.js) başlatıldı...');
 
   while (true) {
+    const now = Date.now();
     const todayStr = new Date().toISOString().slice(0, 10);
 
-    if (lastFixtureScanDate !== todayStr) {
-      await scanTodayFixtures();
+    // İlk açılışta veya 12 saatte bir 3 günlük fikstürü tara
+    if (lastFixtureScanTime === 0 || now - lastFixtureScanTime >= FIXTURE_REFRESH_INTERVAL_MS) {
+      await scanUpcomingFixtures();
+    }
+
+    // Günde 1 kez tüm liglerin puan durumunu ve kadroları yenile
+    if (lastFullStandingsDate !== todayStr) {
       await syncAllStandingsOnceDaily();
+    }
+    if (lastSquadSyncDate !== todayStr) {
       await syncAllSquadsOnceDaily();
     }
 
@@ -245,11 +262,12 @@ async function startAdaptiveSync() {
     const N = activeLeagues.length;
 
     if (N === 0) {
-      console.log(`😴 [${new Date().toLocaleTimeString('tr-TR')}] Canlı maç yok. Uyku modunda (15 dk bekleniyor)...`);
-      await sleep(15 * 60 * 1000);
+      console.log(`😴 [${new Date().toLocaleTimeString('tr-TR')}] Şu an aktif/canlı maç yok. Uyku modunda (5 dk sonra tekrar kontrol edilecek)...`);
+      await sleep(5 * 60 * 1000);
       continue;
     }
 
+    // Dinamik istek dağıtımı: dakikada maks. 9 istek
     const cycleSec = Math.max(7, Math.round((N * 60) / SAFE_REQ_PER_MIN));
     const delayMs = Math.max(MIN_DELAY_MS, Math.round((cycleSec * 1000) / N));
     console.log(`⚡ Aktif Lig (N=${N}): [${activeLeagues.join(', ')}] | Tur: ~${cycleSec} sn | İstek arası: ${(delayMs / 1000).toFixed(1)} sn`);
