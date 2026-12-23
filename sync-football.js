@@ -3,6 +3,7 @@
 // Render.com + UptimeRobot uyumlu 7/24 Akıllı Dinamik Güncelleme + CANLI PUAN DURUMU
 
 const http = require('http');
+const crypto = require('crypto');
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY;
@@ -18,6 +19,7 @@ http.createServer((req, res) => {
 });
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sha1 = (obj) => crypto.createHash('sha1').update(JSON.stringify(obj)).digest('hex');
 
 const LEAGUES = [
   { code: 'PL', name: 'Premier League' },
@@ -36,26 +38,35 @@ const LEAGUES = [
 
 const LEAGUE_MAP = Object.fromEntries(LEAGUES.map((l) => [l.code, l.name]));
 const NATIONAL_CODES = new Set(['EC', 'WC']);
+const DONE_STATUSES = new Set(['FINISHED', 'AWARDED', 'POSTPONED', 'CANCELLED']);
 
 const SAFE_REQ_PER_MIN = 9;
 const MIN_DELAY_MS = 7000;
 const PRE_MATCH_BUFFER_MS = 5 * 60 * 1000;
-const MATCH_DURATION_MS = 2.5 * 60 * 60 * 1000;
-const FIXTURE_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000; // Günde 2 kez (12 saatte bir) fikstür güncelle
+const MATCH_DURATION_MS = 135 * 60 * 1000; // 2 saat 15 dk güvenlik sınırı
+const FIXTURE_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 saatte bir 3 günlük fikstür güncelle
 
 let todayMatchesCache = [];
 let lastFixtureScanTime = 0;
 let lastSquadSyncDate = null;
 let lastFullStandingsDate = null;
+let remainingMinuteQuota = 10;
+const hashCache = new Map(); // leagueCode -> son puan durumu hash'i
 
-// Football-Data API isteği (429 korumalı)
+// Football-Data API isteği (429 + Header Kilidi korumalı)
 async function fetchFD(endpoint) {
   const res = await fetch(`https://api.football-data.org/v4${endpoint}`, {
     headers: { 'X-Auth-Token': FOOTBALL_DATA_KEY }
   });
 
+  const avail = res.headers.get('x-requests-available-minute');
+  if (avail !== null) {
+    remainingMinuteQuota = Number(avail);
+  }
+
   if (res.status === 429) {
     console.warn('⚠️ 429 limit uyarısı! 60 sn bekleniyor...');
+    remainingMinuteQuota = 0;
     await sleep(60000);
     return null;
   }
@@ -66,6 +77,61 @@ async function fetchFD(endpoint) {
   }
 
   return res.json();
+}
+
+// Supabase'e 3 günlük takvimi yaz (Restart sonrası unutulmaması için)
+async function upsertUpcomingWindows(matches) {
+  if (!matches.length) return;
+  const rows = matches.map((m) => ({
+    match_id: m.id,
+    competition_code: m.competition.code,
+    utc_date: m.utcDate,
+    status: m.status,
+    updated_at: new Date().toISOString()
+  }));
+
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/upcoming_windows?on_conflict=match_id`, {
+    method: 'POST',
+    headers: {
+      'apikey': SUPABASE_SERVICE_KEY,
+      'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
+      'Content-Type': 'application/json',
+      'Prefer': 'resolution=merge-duplicates'
+    },
+    body: JSON.stringify(rows)
+  });
+
+  if (!res.ok) {
+    console.error('upcoming_windows yazma hatası:', res.status, await res.text());
+  } else {
+    console.log(`✅ ${rows.length} maç upcoming_windows tablosuna kaydedildi.`);
+  }
+}
+
+// Açılışta Supabase'den mevcut takvimi yükle (0 API isteği)
+async function loadFixturesFromSupabase() {
+  const now = Date.now();
+  const minTime = new Date(now - 3 * 60 * 60 * 1000).toISOString();
+  const res = await fetch(
+    `${SUPABASE_URL}/rest/v1/upcoming_windows?utc_date=gte.${encodeURIComponent(minTime)}&select=match_id,competition_code,utc_date,status`,
+    {
+      headers: {
+        'apikey': SUPABASE_SERVICE_KEY,
+        'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`
+      }
+    }
+  );
+  if (!res.ok) return;
+  const data = await res.json();
+  if (Array.isArray(data) && data.length > 0) {
+    todayMatchesCache = data.map((r) => ({
+      id: r.match_id,
+      competition: { code: r.competition_code },
+      utcDate: r.utc_date,
+      status: r.status
+    }));
+    console.log(`📥 Supabase'den ${todayMatchesCache.length} kayıtlı maç yüklendi (0 API isteği).`);
+  }
 }
 
 // 1. Puan durumunu Supabase'e yaz
@@ -119,7 +185,7 @@ async function fetchLiveMatches() {
   return data.matches.filter((m) => LEAGUE_MAP[m.competition?.code]);
 }
 
-// 4. Tek ligin puan durumunu çek + varsa canlı maç skorlarını üstüne ekle
+// 4. Tek ligin puan durumunu çek + varsa canlı maç skorlarını üstüne ekle (Hash kontrollü)
 async function syncLeagueStandings(code, liveMatches = []) {
   const leagueName = LEAGUE_MAP[code];
   if (!leagueName) return;
@@ -193,27 +259,35 @@ async function syncLeagueStandings(code, liveMatches = []) {
     }
   }
 
+  // Hash kontrolü: Veri değişmediyse Supabase'e gereksiz UPDATE atma
+  const newHash = sha1(rows);
+  if (hashCache.get(code) === newHash) {
+    return;
+  }
+
   const liveTag = appliedLive > 0 ? ` (+${appliedLive} canlı maç eklendi)` : '';
-  console.log(`🔄 [${new Date().toLocaleTimeString('tr-TR')}] ${leagueName}: ${rows.length} takım çekildi${liveTag}.`);
+  console.log(`🔄 [${new Date().toLocaleTimeString('tr-TR')}] ${leagueName}: ${rows.length} takım çekildi${liveTag} | Kalan kota: ${remainingMinuteQuota}`);
   await upsertStandings(rows);
+  hashCache.set(code, newHash);
 }
 
-// 5. Dün–Bugün–Yarın (3 günlük) fikstürü tara (UTC farkından maç kaçırmaz, sadece 1 istek)
+// 5. Önümüzdeki 3 günü tara (UTC farkından maç kaçırmaz, sadece 1 istek)
 async function scanUpcomingFixtures() {
   const now = new Date();
-  const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-  const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const dateFrom = now.toISOString().slice(0, 10);
+  const dateTo = new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-  console.log(`\n📅 [${yesterday} → ${tomorrow}] Fikstür taranıyor...`);
+  console.log(`\n📅 [${dateFrom} → ${dateTo}] 3 günlük fikstür taranıyor...`);
 
-  const data = await fetchFD(`/matches?dateFrom=${yesterday}&dateTo=${tomorrow}`);
+  const data = await fetchFD(`/matches?dateFrom=${dateFrom}&dateTo=${dateTo}`);
   if (!data || !Array.isArray(data.matches)) return;
 
   todayMatchesCache = data.matches.filter((m) => LEAGUE_MAP[m.competition?.code]);
   lastFixtureScanTime = Date.now();
+  await upsertUpcomingWindows(todayMatchesCache);
 
   const uniqueLeagues = [...new Set(todayMatchesCache.map((m) => m.competition.code))];
-  console.log(`🎯 Önümüzdeki maçları olan ligler (${uniqueLeagues.length}): ${uniqueLeagues.join(', ') || 'YOK'}`);
+  console.log(`🎯 Önümüzdeki 3 günde maçı olan ligler (${uniqueLeagues.length}): ${uniqueLeagues.join(', ') || 'YOK'}`);
 }
 
 // 6. O an aktif (canlı / başlamasına 5 dk kalmış) ligleri bul
@@ -222,7 +296,7 @@ function getActiveLeagueCodes() {
   const activeSet = new Set();
 
   for (const m of todayMatchesCache) {
-    if (m.status === 'FINISHED' || m.status === 'POSTPONED' || m.status === 'CANCELLED') continue;
+    if (DONE_STATUSES.has(m.status)) continue;
     const kickoff = new Date(m.utcDate).getTime();
     const isLive = ['IN_PLAY', 'PAUSED', 'HALFTIME'].includes(m.status);
     const inWindow = now >= kickoff - PRE_MATCH_BUFFER_MS && now <= kickoff + MATCH_DURATION_MS;
@@ -298,9 +372,20 @@ async function syncAllStandingsOnceDaily() {
 async function startAdaptiveSync() {
   console.log('🚀 FootMetrics Akıllı Senkronizasyon + Canlı Puan Durumu başlatıldı...');
 
+  // Açılışta önce Supabase'deki mevcut 3 günlük takvimi oku (restart koruması)
+  await loadFixturesFromSupabase();
+
   while (true) {
     const now = Date.now();
     const todayStr = new Date().toISOString().slice(0, 10);
+
+    // Header Kilidi: Kalan istek 1 veya altına düştüyse 60 sn dinlen
+    if (remainingMinuteQuota <= 1) {
+      console.warn('🛑 [KOTA KILIDI] Kalan istek <= 1, 60 sn bekleniyor...');
+      await sleep(60000);
+      remainingMinuteQuota = 10;
+      continue;
+    }
 
     // İlk açılışta veya 12 saatte bir 3 günlük fikstürü tara
     if (lastFixtureScanTime === 0 || now - lastFixtureScanTime >= FIXTURE_REFRESH_INTERVAL_MS) {
@@ -319,24 +404,27 @@ async function startAdaptiveSync() {
     const N = activeLeagues.length;
 
     if (N === 0) {
-      console.log(`😴 [${new Date().toLocaleTimeString('tr-TR')}] Şu an aktif/canlı maç yok. Uyku modunda (5 dk sonra tekrar kontrol edilecek)...`);
-      await sleep(5 * 60 * 1000);
+      console.log(`😴 [${new Date().toLocaleTimeString('tr-TR')}] Şu an aktif/canlı maç yok. Uyku modunda (60 sn sonra kontrol edilecek)...`);
+      await sleep(60 * 1000);
       continue;
     }
 
     // Tur başında canlı skorları tek istekte çek
     const liveMatches = await fetchLiveMatches();
-    await sleep(MIN_DELAY_MS);
+    await sleep(200);
 
-    // Dinamik istek dağıtımı: dakikada maks. 9 istek
-    const cycleSec = Math.max(7, Math.round((N * 60) / SAFE_REQ_PER_MIN));
-    const delayMs = Math.max(MIN_DELAY_MS, Math.round((cycleSec * 1000) / N));
-    console.log(`⚡ Aktif Lig (N=${N}): [${activeLeagues.join(', ')}] | Canlı maç: ${liveMatches.length} | Tur: ~${cycleSec} sn`);
-
+    // Aktif olan TÜM ligleri aynı anda (art arda 200ms arayla) çek
+    console.log(`⚡ Aktif Lig (N=${N}): [${activeLeagues.join(', ')}] | Canlı maç: ${liveMatches.length}`);
     for (const code of activeLeagues) {
       await syncLeagueStandings(code, liveMatches);
-      await sleep(delayMs);
+      if (remainingMinuteQuota <= 1) break;
+      await sleep(200);
     }
+
+    // Altın Formül: Hepsini aynı anda çektikten sonra max(7, yuvarla(N * 60 / 9)) sn bekle
+    const waitSeconds = Math.max(7, Math.round((N * 60) / SAFE_REQ_PER_MIN));
+    console.log(`⏳ Sonraki tur ${waitSeconds} sn sonra.`);
+    await sleep(waitSeconds * 1000);
   }
 }
 
