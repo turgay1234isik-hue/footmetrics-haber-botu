@@ -71,8 +71,7 @@ function cleanArticleText(text) {
     .replace(/Font Boyutu[\s\S]*?Oluşturulma Tarihi:[^\n]+/gi, '')
     .replace(/Yazıyı Büyüt|Yazıyı Küçült|Paylaş NSosyal|Linki Kopyala|Flipboard|Whatsapp|Linkedin/gi, '')
     .replace(/Devamı için tıklayınız\.?/gi, '')
-    .replace(/Önceki haber[\s\S]*$/gi, '')
-    .replace(/Sonraki haber[\s\S]*$/gi, '')
+    .replace(/^(Önceki haber|Sonraki haber):?.*$/gim, '')
     .replace(/([.!?])([A-ZÇĞİÖŞÜ])/g, '$1 $2')
     .replace(/\s+/g, ' ')
     .trim();
@@ -208,14 +207,23 @@ ${rawText}`;
       }
 
       const data = await res.json();
-      const rewritten = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      const candidate = data?.candidates?.[0];
+      const finishReason = candidate?.finishReason;
+      const rewritten = candidate?.content?.parts?.[0]?.text?.trim();
       if (!rewritten) continue;
 
       if (/^NOT_SPORTS$/i.test(rewritten)) {
         return 'NOT_SPORTS';
       }
 
-      if (rewritten.length > 200) {
+      // Yanıt yarıda kesildiyse (MAX_TOKENS vb.) kabul etme, bir sonraki modeli dene
+      if (finishReason && finishReason !== 'STOP') {
+        console.warn(`Gemini yanıtı yarım kaldı (${modelCfg.model}): ${finishReason}`);
+        continue;
+      }
+
+      // Cümle sonu işaretiyle bitmiyorsa (ör. "sarı-kırmız") kesik say
+      if (rewritten.length > 200 && /[.!?…"”’)]$/.test(rewritten)) {
         discoveredModels = [
           modelCfg,
           ...models.filter(x => x.model !== modelCfg.model || x.version !== modelCfg.version)
@@ -253,24 +261,23 @@ async function fetchArticleDetails(url) {
 
     let fullText = extractJsonLdBody(html);
 
-    if (!fullText || fullText.length < 350) {
-      const articleMatch =
-        html.match(/<div[^>]+itemprop=["']articleBody["'][^>]*>([\s\S]*?)<\/div>/i) ||
-        html.match(/<article[^>]*>([\s\S]*?)<\/article>/i) ||
-        html.match(/<main[^>]*>([\s\S]*?)<\/main>/i);
-      const scope = articleMatch ? articleMatch[1] : html;
-      const pMatches = [...scope.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)];
+    // JSON-LD kesik özet verse bile <p> etiketlerini kontrol edip en uzun olanı al
+    const articleMatch =
+      html.match(/<div[^>]+itemprop=["']articleBody["'][^>]*>([\s\S]*?)<\/div>/i) ||
+      html.match(/<article[^>]*>([\s\S]*?)<\/article>/i) ||
+      html.match(/<main[^>]*>([\s\S]*?)<\/main>/i);
+    const scope = articleMatch ? articleMatch[1] : html;
+    const pMatches = [...scope.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)];
 
-      const paragraphs = pMatches
-        .map(m => cleanArticleText(stripTags(m[1])))
-        .filter(text =>
-          text.length > 55 &&
-          !/çerez|cookie|gizlilik|abone ol|tüm hakları saklıdır|bildirimleri aç|reklam|uygulamamızı indirin|font boyutu|paylaş|linki kopyala/i.test(text)
-        );
+    const paragraphs = pMatches
+      .map(m => cleanArticleText(stripTags(m[1])))
+      .filter(text =>
+        text.length > 55 &&
+        !/çerez|cookie|gizlilik|abone ol|tüm hakları saklıdır|bildirimleri aç|reklam|uygulamamızı indirin|font boyutu|paylaş|linki kopyala/i.test(text)
+      );
 
-      const pText = paragraphs.slice(0, 20).join('\n\n');
-      if (pText.length > fullText.length) fullText = pText;
-    }
+    const pText = paragraphs.slice(0, 20).join('\n\n');
+    if (pText.length > fullText.length) fullText = pText;
 
     return { fullText, imageUrl };
   } catch (_) {
