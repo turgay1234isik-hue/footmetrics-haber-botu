@@ -1,7 +1,7 @@
 // sync-football.js
 // Node 22/24 yerleşik fetch kullanır, ekstra paket gerektirmez.
 // Render.com + UptimeRobot uyumlu 7/24 Akıllı Dinamik Güncelleme
-// Football-Data (12 Büyük Lig) + GOAL API (Süper Lig, UEL, UECL, Dünya Ligleri)
+// Football-Data (12 Büyük Lig) + GOAL API (31 Lig/Turnuva)
 
 const http = require('http');
 const crypto = require('crypto');
@@ -59,30 +59,7 @@ let remainingMinuteQuota = 10;
 const hashCache = new Map();
 
 // ========================
-// 2. GOAL API LİGLERİ (Net ID'ler)
-// ========================
-const GOAL_LEAGUES = [
-  // Tier 1 (Öncelikli - 5 dk'da bir)
-  { id: 'cmr77dw0q00eprx06rqew3m48', name: 'Trendyol Süper Lig', tier: 1 },
-  { id: 'cmr77dw3900f6rx06tuqwft2d', name: 'UEFA Avrupa Ligi', tier: 1 },
-  { id: 'cmr77dw3900f9rx06laad8onf', name: 'UEFA Konferans Ligi', tier: 1 },
-  { id: 'cmr77dw4800fgrx06rwmig2h8', name: 'UEFA Uluslar Ligi', tier: 1 },
-
-  // Tier 4 (Alt Ligler & Dünya Ligleri - Saatlik)
-  { id: 'cmr77dw0q00eqrx06ekzy1wgb', name: 'Trendyol 1. Lig', tier: 4 },
-  { id: 'cmr77dw0q00errx0657hn088m', name: 'TFF 2. Lig', tier: 4 },
-  { id: 'cmr77dvnt006orx06io7l06lv', name: 'La Liga 2', tier: 4 },
-  { id: 'cmr77dvpd006zrx06dmggkel8', name: 'Serie B', tier: 4 },
-  { id: 'cmr77dvgm0001rx060h6ivt4p', name: '2. Bundesliga', tier: 4 },
-  { id: 'cmr77dvqg007drx06q6y56j5u', name: 'Ligue 2', tier: 4 },
-  { id: 'cmr77dvtx009krx06tw1t8obh', name: 'MLS', tier: 4 },
-  { id: 'cmr77dvsv008srx06mier6t7r', name: 'Liga MX', tier: 4 },
-  { id: 'cmr77dx7h00rvrx060kholaxg', name: 'J1 League', tier: 4 },
-  { id: 'cmr77dvhg0019rx06c0fx6cwh', name: 'CONMEBOL Libertadores', tier: 4 },
-  { id: 'cmr77dvhh002wrx06ezrq4v7y', name: 'CONCACAF Uluslar Ligi', tier: 4 },
-  { id: 'cmr77dwv800nyrx06rv1cpvue', name: 'FIFA Kulüpler Dünya Kupası', tier: 4 }
-  // ========================
-// 2. GOAL API LİGLERİ (Net ID'ler)
+// 2. GOAL API LİGLERİ (Net ID'ler - 31 Lig)
 // ========================
 const GOAL_LEAGUES = [
   // Tier 1 (Öncelikli - 5 dk'da bir)
@@ -120,8 +97,7 @@ const GOAL_LEAGUES = [
   { id: 'cmr77dw9200gmrx06o9tqq555', name: 'Çekya First League', tier: 4 },
   { id: 'cmr77dwa300hcrx06k4a5z7z4', name: 'Hırvatistan HNL', tier: 4 },
   { id: 'cmr77dwfu00jsrx06lzqv6ouq', name: 'Sırbistan Super Liga', tier: 4 },
-  { id: 'cmr77dwar00horx06biku04et', name: 'Romanya Liga 1', tier: 4 },
-];
+  { id: 'cmr77dwar00horx06biku04et', name: 'Romanya Liga 1', tier: 4 }
 ];
 
 const GOAL_DAILY_LIMIT = 900;
