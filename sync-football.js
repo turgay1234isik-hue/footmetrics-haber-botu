@@ -81,6 +81,47 @@ const GOAL_LEAGUES = [
   { id: 'cmr77dvhg0019rx06c0fx6cwh', name: 'CONMEBOL Libertadores', tier: 4 },
   { id: 'cmr77dvhh002wrx06ezrq4v7y', name: 'CONCACAF Uluslar Ligi', tier: 4 },
   { id: 'cmr77dwv800nyrx06rv1cpvue', name: 'FIFA Kulüpler Dünya Kupası', tier: 4 }
+  // ========================
+// 2. GOAL API LİGLERİ (Net ID'ler)
+// ========================
+const GOAL_LEAGUES = [
+  // Tier 1 (Öncelikli - 5 dk'da bir)
+  { id: 'cmr77dw0q00eprx06rqew3m48', name: 'Trendyol Süper Lig', tier: 1 },
+  { id: 'cmr77dw3900f6rx06tuqwft2d', name: 'UEFA Avrupa Ligi', tier: 1 },
+  { id: 'cmr77dw3900f9rx06laad8onf', name: 'UEFA Konferans Ligi', tier: 1 },
+  { id: 'cmr77dw4800fgrx06rwmig2h8', name: 'UEFA Uluslar Ligi', tier: 1 },
+
+  // Tier 4 (Alt Ligler & Dünya Ligleri - Saatlik)
+  { id: 'cmr77dw0q00eqrx06ekzy1wgb', name: 'Trendyol 1. Lig', tier: 4 },
+  { id: 'cmr77dw0q00errx0657hn088m', name: 'TFF 2. Lig', tier: 4 },
+  { id: 'cmr77dvnt006orx06io7l06lv', name: 'La Liga 2', tier: 4 },
+  { id: 'cmr77dvpd006zrx06dmggkel8', name: 'Serie B', tier: 4 },
+  { id: 'cmr77dvgm0001rx060h6ivt4p', name: '2. Bundesliga', tier: 4 },
+  { id: 'cmr77dvqg007drx06q6y56j5u', name: 'Ligue 2', tier: 4 },
+  { id: 'cmr77dvtx009krx06tw1t8obh', name: 'MLS', tier: 4 },
+  { id: 'cmr77dvsv008srx06mier6t7r', name: 'Liga MX', tier: 4 },
+  { id: 'cmr77dx7h00rvrx060kholaxg', name: 'J1 League', tier: 4 },
+  { id: 'cmr77dvhg0019rx06c0fx6cwh', name: 'CONMEBOL Libertadores', tier: 4 },
+  { id: 'cmr77dvhh002wrx06ezrq4v7y', name: 'CONCACAF Uluslar Ligi', tier: 4 },
+  { id: 'cmr77dwv800nyrx06rv1cpvue', name: 'FIFA Kulüpler Dünya Kupası', tier: 4 },
+
+  // Eklenen 15 Avrupa Üst Ligi (Tier 4 - Saatlik)
+  { id: 'cmr77dw9g00gvrx06jlglb47m', name: 'Belçika Pro League', tier: 4 },
+  { id: 'cmr77dwe100j5rx064jkxo63c', name: 'İskoçya Premiership', tier: 4 },
+  { id: 'cmr77dvjm005brx062i1cpb4k', name: 'Avusturya Bundesliga', tier: 4 },
+  { id: 'cmr77dvyx00egrx06pta3wmnc', name: 'İsviçre Super League', tier: 4 },
+  { id: 'cmr77dwfb00jmrx06oapyzogf', name: 'Yunanistan Super League 1', tier: 4 },
+  { id: 'cmr77dvua00a4rx061d2jre7p', name: 'Rusya Premier League', tier: 4 },
+  { id: 'cmr77dwdf00ixrx06z6havnxo', name: 'Ukrayna Premier League', tier: 4 },
+  { id: 'cmr77dw1z00exrx062x6co26u', name: 'Danimarka Superliga', tier: 4 },
+  { id: 'cmr77dvr3007lrx061vsn0yjt', name: 'Norveç Eliteserien', tier: 4 },
+  { id: 'cmr77dvit0052rx06pj7safds', name: 'İsveç Allsvenskan', tier: 4 },
+  { id: 'cmr77dw8j00gerx06xvshbkow', name: 'Polonya Ekstraklasa', tier: 4 },
+  { id: 'cmr77dw9200gmrx06o9tqq555', name: 'Çekya First League', tier: 4 },
+  { id: 'cmr77dwa300hcrx06k4a5z7z4', name: 'Hırvatistan HNL', tier: 4 },
+  { id: 'cmr77dwfu00jsrx06lzqv6ouq', name: 'Sırbistan Super Liga', tier: 4 },
+  { id: 'cmr77dwar00horx06biku04et', name: 'Romanya Liga 1', tier: 4 },
+];
 ];
 
 const GOAL_DAILY_LIMIT = 900;
