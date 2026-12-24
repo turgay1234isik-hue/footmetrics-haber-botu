@@ -204,9 +204,21 @@ async function loadFixturesFromSupabase() {
   }
 }
 
-// Puan durumunu Supabase'e yaz
+// Puan durumunu Supabase'e yaz (Tekrar eden league+team satırlarını otomatik temizler)
 async function upsertStandings(rows) {
   if (!rows.length) return;
+
+  // Aynı league + team ikilisi birden fazla gelirse sadece tekini (en güncel/yüksek oynanan maç sayısını) al
+  const dedupedMap = new Map();
+  for (const r of rows) {
+    const key = `${r.league}::${r.team}`;
+    const existing = dedupedMap.get(key);
+    if (!existing || r.played >= existing.played) {
+      dedupedMap.set(key, r);
+    }
+  }
+  const uniqueRows = Array.from(dedupedMap.values());
+
   const res = await fetch(`${SUPABASE_URL}/rest/v1/standings?on_conflict=league,team`, {
     method: 'POST',
     headers: {
@@ -215,13 +227,13 @@ async function upsertStandings(rows) {
       'Content-Type': 'application/json',
       'Prefer': 'resolution=merge-duplicates'
     },
-    body: JSON.stringify(rows)
+    body: JSON.stringify(uniqueRows)
   });
 
   if (!res.ok) {
     console.error('Standings yazma hatası:', res.status, await res.text());
   } else {
-    console.log(`✅ ${rows.length} takım standings tablosuna güncellendi.`);
+    console.log(`✅ ${uniqueRows.length} takım standings tablosuna güncellendi.`);
   }
 }
 
@@ -352,7 +364,6 @@ async function syncGoalLeagueStandings(leagueObj) {
 
   const rows = [];
   for (const item of rawList) {
-    // Eğer iç içe grup/tablo yapısıysa düzleştir
     if (Array.isArray(item.table)) {
       for (const t of item.table) {
         const entry = mapGoalStandingRow(leagueObj.name, t, item.group || item.name || null);
