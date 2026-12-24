@@ -376,12 +376,15 @@ async function syncGoalLeagueStandings(leagueObj) {
         : [];
 
   if (!rawList.length) return;
-  
-console.log(`🔎 [${leagueObj.name}] rawList uzunluğu:`, rawList.length, JSON.stringify(rawList.map(x => ({ stage: x.stageName || x.name || x.group, season: x.season, len: x.table?.length }))));
-  
-  // API birden fazla aşama/grup döndürdüyse (İskoçya, Avusturya, İsviçre, Yunanistan, Çekya vb.)
-  // sadece ilk (ana/güncel) tabloyu al, playoff/alt grup karışmasını önle
-  const targetList = Array.isArray(rawList[0]?.table) ? [rawList[0]] : rawList;
+
+  // Sadece güncel normal sezonu ("Current" veya "Regular season") filtrele
+  const currentOnly = rawList.filter((item) => {
+    const st = String(item.stageName || item.name || item.group || '').toLowerCase();
+    return st === 'current' || st === 'regular season';
+  });
+
+  // Eğer ligde "Current"/"Regular season" etiketi varsa sadece onları al, yoksa tüm listeyi al
+  const targetList = currentOnly.length > 0 ? currentOnly : rawList;
 
   const rows = [];
   for (const item of targetList) {
