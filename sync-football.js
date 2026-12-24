@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY;
 const FOOTBALL_DATA_KEY = process.env.FOOTBALL_DATA_KEY;
+const GOAL_API_KEY = process.env.GOAL_API_KEY;
 const PORT = process.env.PORT || 3000;
 
 // Render'ın "No open ports detected" hatasını çözen ve UptimeRobot'un ping atacağı mini sunucu
@@ -131,6 +132,45 @@ async function loadFixturesFromSupabase() {
       status: r.status
     }));
     console.log(`📥 Supabase'den ${todayMatchesCache.length} kayıtlı maç yüklendi (0 API isteği).`);
+  }
+}
+
+// GOAL API Lig ID & Sezon Keşfi (Sadece açılışta 1 istek harcar)
+async function logGoalApiLeaguesOnce() {
+  if (!GOAL_API_KEY) {
+    console.warn('⚠️ GOAL_API_KEY tanımlı değil, keşif atlandı.');
+    return;
+  }
+
+  const TARGET_KEYWORDS = [
+    'super lig', 'süper lig', '1. lig', '2. lig', 'turkiye', 'turkey', 'ziraat', 'super kupa',
+    'europa league', 'conference league', 'nations league', 'super cup',
+    'libertadores', 'club world cup',
+    'saudi', 'mls', 'argentina', 'liga profesional', 'liga mx', 'j1', 'k league'
+  ];
+
+  try {
+    const res = await fetch('https://api.goal-api.com/v1/leagues', {
+      headers: { 'Authorization': `Bearer ${GOAL_API_KEY}` }
+    });
+
+    if (!res.ok) {
+      console.error(`❌ GOAL API /leagues hatası (${res.status}):`, await res.text());
+      return;
+    }
+
+    const json = await res.json();
+    const list = Array.isArray(json.data) ? json.data : [];
+    console.log(`\n🔎 [GOAL API] Toplam ${list.length} lig bulundu. Hedef eşleşmeler:`);
+    for (const l of list) {
+      const hay = `${l.name || ''} ${l.countryName || ''}`.toLowerCase();
+      if (TARGET_KEYWORDS.some((kw) => hay.includes(kw))) {
+        console.log(`   ID: ${l.id} | apiId: ${l.apiId} | ${l.countryName} - ${l.name} | Sezon: ${l.season}`);
+      }
+    }
+    console.log('🔎 [GOAL API] Keşif tamamlandı.\n');
+  } catch (err) {
+    console.error('❌ GOAL API keşif bağlantı hatası:', err.message);
   }
 }
 
@@ -374,6 +414,9 @@ async function startAdaptiveSync() {
 
   // Açılışta önce Supabase'deki mevcut 3 günlük takvimi oku (restart koruması)
   await loadFixturesFromSupabase();
+
+  // GOAL API lig ID'lerini ve güncel sezonu Render loglarına yazdır (1 istek)
+  await logGoalApiLeaguesOnce();
 
   while (true) {
     const now = Date.now();
