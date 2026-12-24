@@ -82,7 +82,6 @@ let goalQuotaDate = new Date().toISOString().slice(0, 10);
 let goalRequestsToday = 0;
 let lastGoalTier1Sync = 0;
 let lastGoalTier4Sync = 0;
-let loggedGoalSample = false;
 
 function canUseGoalApi() {
   if (!GOAL_API_KEY) return false;
@@ -352,22 +351,15 @@ async function syncGoalLeagueStandings(leagueObj) {
 
   if (!rawList.length) return;
 
-  // Gerçek alan adlarını görmek için tek seferlik örnek satır logu
-  if (!loggedGoalSample) {
-    const first = Array.isArray(rawList[0]?.table) ? rawList[0].table[0] : rawList[0];
-    console.log(`🔍 [GOAL API ÖRNEK SATIR] ${leagueObj.name}:`, JSON.stringify(first));
-    loggedGoalSample = true;
-  }
-
   const rows = [];
   for (const item of rawList) {
     if (Array.isArray(item.table)) {
       for (const t of item.table) {
-        const entry = mapGoalStandingRow(leagueObj.name, t, item.group || item.name || null);
+        const entry = mapGoalStandingRow(leagueObj.name, t, item.group || item.name || item.stageName || null);
         if (entry) rows.push(entry);
       }
     } else {
-      const entry = mapGoalStandingRow(leagueObj.name, item, item.group || null);
+      const entry = mapGoalStandingRow(leagueObj.name, item, item.group || item.stageName || null);
       if (entry) rows.push(entry);
     }
   }
@@ -387,17 +379,14 @@ function mapGoalStandingRow(leagueName, r, groupName) {
   const teamName = r.team?.name || r.teamName || r.name;
   if (!teamName) return null;
 
-  const s = r.overall || r.all || r.stats || r;
-
-  const played = Number(s.played ?? s.playedGames ?? s.matchesPlayed ?? s.gamesPlayed ?? s.mp ?? r.played ?? r.matchesPlayed ?? 0);
-  const won = Number(s.won ?? s.wins ?? s.win ?? s.w ?? r.won ?? r.wins ?? 0);
-  const drawn = Number(s.drawn ?? s.draws ?? s.draw ?? s.d ?? r.drawn ?? r.draws ?? 0);
-  const lost = Number(s.lost ?? s.losses ?? s.loss ?? s.lose ?? s.l ?? r.lost ?? r.losses ?? 0);
-
-  const gf = Number(s.goalsFor ?? s.goals_for ?? s.gf ?? s.goals?.for ?? s.goalsScored ?? r.goalsFor ?? r.goals_for ?? 0);
-  const ga = Number(s.goalsAgainst ?? s.goals_against ?? s.ga ?? s.goals?.against ?? s.goalsConceded ?? r.goalsAgainst ?? r.goals_against ?? 0);
-  const gd = s.goalDifference ?? s.goal_difference ?? s.goalsDiff ?? s.gd ?? r.goalDifference ?? r.goal_difference ?? (gf - ga);
-  const pts = Number(r.points ?? r.pts ?? s.points ?? s.pts ?? 0);
+  const played = Number(r.overallLeaguePlayed ?? r.played ?? 0);
+  const won = Number(r.overallLeagueW ?? r.won ?? 0);
+  const drawn = Number(r.overallLeagueD ?? r.drawn ?? 0);
+  const lost = Number(r.overallLeagueL ?? r.lost ?? 0);
+  const gf = Number(r.overallLeagueGF ?? r.goalsFor ?? 0);
+  const ga = Number(r.overallLeagueGA ?? r.goalsAgainst ?? 0);
+  const gd = gf - ga;
+  const pts = Number(r.overallLeaguePTS ?? r.points ?? 0);
 
   return {
     league: leagueName,
@@ -409,7 +398,7 @@ function mapGoalStandingRow(leagueName, r, groupName) {
     lost,
     gf,
     ga,
-    gd: Number(gd),
+    gd,
     pts
   };
 }
