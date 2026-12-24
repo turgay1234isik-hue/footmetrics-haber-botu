@@ -377,8 +377,12 @@ async function syncGoalLeagueStandings(leagueObj) {
 
   if (!rawList.length) return;
 
+  // API birden fazla aşama/grup döndürdüyse (İskoçya, Avusturya, İsviçre, Yunanistan, Çekya vb.)
+  // sadece ilk (ana/güncel) tabloyu al, playoff/alt grup karışmasını önle
+  const targetList = Array.isArray(rawList[0]?.table) ? [rawList[0]] : rawList;
+
   const rows = [];
-  for (const item of rawList) {
+  for (const item of targetList) {
     if (Array.isArray(item.table)) {
       for (const t of item.table) {
         const entry = mapGoalStandingRow(leagueObj.name, t, item.group || item.name || item.stageName || null);
