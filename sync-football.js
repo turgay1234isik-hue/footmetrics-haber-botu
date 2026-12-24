@@ -1,7 +1,7 @@
 // sync-football.js
-// Node 18+ yerleşik fetch kullanır, ekstra paket gerektirmez.
+// Node 22/24 yerleşik fetch + WebSocket kullanır, ekstra paket gerektirmez.
 // Render.com + UptimeRobot uyumlu 7/24 Akıllı Dinamik Güncelleme
-// Football-Data (12 Büyük Lig) + GOAL API (Süper Lig, UEL, UECL, Dünya Ligleri - 4 Katmanlı Kota Korumalı)
+// Football-Data (12 Büyük Lig) + GOAL API (Süper Lig, UEL, UECL, Dünya Ligleri + WebSocket Canlı Gol Tetikleyici)
 
 const http = require('http');
 const crypto = require('crypto');
@@ -77,14 +77,25 @@ const GOAL_LEAGUES = [
   { id: 'cmr77dwv800nyrx06rv1cpvue', name: 'FIFA Kulüpler Dünya Kupası', tier: 4 }
 ];
 
+const GOAL_LEAGUE_BY_ID = Object.fromEntries(GOAL_LEAGUES.map((l) => [l.id, l]));
+
 const GOAL_DAILY_LIMIT = 900; // 1.000 limit için 100 güvenlik payı
-const GOAL_TIER1_INTERVAL_MS = 5 * 60 * 1000;   // 5 dk'da bir kontrol
+const GOAL_TIER1_INTERVAL_MS = 5 * 60 * 1000;   // 5 dk'da bir güvenlik kontrolü
 const GOAL_TIER4_INTERVAL_MS = 60 * 60 * 1000;  // 60 dk'da bir kontrol
+const GOAL_LIVE_SCAN_INTERVAL_MS = 2 * 60 * 1000; // 2 dk'da bir canlı maç abonelik kontrolü
+const GOAL_WS_DEBOUNCE_MS = 15 * 1000;          // Aynı lig için 15 sn'de en fazla 1 puan durumu isteği
 
 let goalQuotaDate = new Date().toISOString().slice(0, 10);
 let goalRequestsToday = 0;
 let lastGoalTier1Sync = 0;
 let lastGoalTier4Sync = 0;
+let lastGoalLiveScan = 0;
+
+// WebSocket Durumları
+let goalWs = null;
+let goalWsAuthed = false;
+const subscribedMatches = new Map(); // matchId -> leagueId
+const lastLeagueWsRefresh = new Map(); // leagueId -> timestamp
 
 function canUseGoalApi() {
   if (!GOAL_API_KEY) return false;
@@ -208,7 +219,6 @@ async function loadFixturesFromSupabase() {
 async function upsertStandings(rows) {
   if (!rows.length) return;
 
-  // Aynı league + team ikilisi birden fazla gelirse sadece tekini (en güncel/yüksek oynanan maç sayısını) al
   const dedupedMap = new Map();
   for (const r of rows) {
     const key = `${r.league}::${r.team}`;
@@ -258,7 +268,7 @@ async function upsertPlayers(rows) {
   }
 }
 
-// Canlı maçları çek (Football-Data — HALFTIME 400 hatası düzeltildi)
+// Canlı maçları çek (Football-Data)
 async function fetchLiveMatches() {
   const data = await fetchFD('/matches?status=IN_PLAY,PAUSED');
   if (!data || !Array.isArray(data.matches)) return [];
@@ -420,6 +430,108 @@ async function syncGoalApiByTier(tier) {
   }
 }
 
+// ========================
+// 3. GOAL API WEBSOCKET (CANLI GOL TETİKLEYİCİSİ)
+// ========================
+function connectGoalWebSocket() {
+  if (!GOAL_API_KEY) return;
+  if (typeof WebSocket === 'undefined') {
+    console.warn('⚠️ Bu Node.js sürümünde yerleşik WebSocket bulunamadı.');
+    return;
+  }
+
+  try {
+    goalWs = new WebSocket('wss://api.goal-api.com/ws');
+  } catch (err) {
+    console.error('❌ [GOAL WS] Başlatma hatası:', err.message);
+    setTimeout(connectGoalWebSocket, 15000);
+    return;
+  }
+
+  goalWs.addEventListener('open', () => {
+    console.log('🔌 [GOAL WS] Bağlandı, kimlik doğrulanıyor...');
+    goalWsAuthed = false;
+    goalWs.send(JSON.stringify({ type: 'auth', apiKey: GOAL_API_KEY }));
+  });
+
+  goalWs.addEventListener('message', async (event) => {
+    let msg;
+    try {
+      msg = JSON.parse(typeof event.data === 'string' ? event.data : event.data.toString());
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'auth_success') {
+      goalWsAuthed = true;
+      console.log('✅ [GOAL WS] Kimlik doğrulandı! Canlı maç abonelikleri aktif.');
+      // Bağlantı yenilendiyse mevcut abonelikleri tekrar gönder
+      for (const matchId of subscribedMatches.keys()) {
+        goalWs.send(JSON.stringify({ type: 'subscribe', resource: 'match', matchId }));
+      }
+      return;
+    }
+
+    if (msg.type === 'match_update') {
+      const matchId = msg.matchId || msg.data?.matchId || msg.data?.id;
+      const leagueId = subscribedMatches.get(matchId) || msg.data?.leagueId;
+      const leagueObj = GOAL_LEAGUE_BY_ID[leagueId];
+      if (!leagueObj) return;
+
+      const lastTs = lastLeagueWsRefresh.get(leagueId) || 0;
+      if (Date.now() - lastTs < GOAL_WS_DEBOUNCE_MS) return;
+
+      lastLeagueWsRefresh.set(leagueId, Date.now());
+      console.log(`⚡ [GOAL WS] Canlı maç güncellemesi (${leagueObj.name}) -> Puan durumu yenileniyor...`);
+      await syncGoalLeagueStandings(leagueObj);
+      return;
+    }
+
+    if (msg.type === 'error') {
+      console.error('❌ [GOAL WS] Sunucu hatası:', msg.message || msg);
+    }
+  });
+
+  goalWs.addEventListener('close', () => {
+    goalWsAuthed = false;
+    console.warn('⚠️ [GOAL WS] Bağlantı koptu. 15 sn sonra tekrar bağlanılacak...');
+    setTimeout(connectGoalWebSocket, 15000);
+  });
+
+  goalWs.addEventListener('error', (err) => {
+    console.error('❌ [GOAL WS] Bağlantı hatası:', err.message || err);
+  });
+}
+
+// Canlı GOAL API maçlarını bul ve WebSocket'e abone ol (maks. 25 eşzamanlı abonelik)
+async function refreshGoalLiveSubscriptions() {
+  if (!canUseGoalApi() || !goalWsAuthed || !goalWs) return;
+
+  const json = await fetchGoalAPI('/fixtures/live');
+  if (!json || !Array.isArray(json.data)) return;
+
+  const liveOurLeagues = json.data.filter((m) => GOAL_LEAGUE_BY_ID[m.leagueId]);
+  const liveIds = new Set(liveOurLeagues.map((m) => m.id));
+
+  // Biten maçlardan çık
+  for (const oldId of [...subscribedMatches.keys()]) {
+    if (!liveIds.has(oldId)) {
+      goalWs.send(JSON.stringify({ type: 'unsubscribe', resource: 'match', matchId: oldId }));
+      subscribedMatches.delete(oldId);
+    }
+  }
+
+  // Yeni canlı maçlara abone ol
+  for (const m of liveOurLeagues) {
+    if (subscribedMatches.size >= 25) break;
+    if (!subscribedMatches.has(m.id)) {
+      goalWs.send(JSON.stringify({ type: 'subscribe', resource: 'match', matchId: m.id }));
+      subscribedMatches.set(m.id, m.leagueId);
+      console.log(`📡 [GOAL WS] Abone olundu: ${GOAL_LEAGUE_BY_ID[m.leagueId].name} (Maç ID: ${m.id})`);
+    }
+  }
+}
+
 // 3 günlük Football-Data fikstür taraması
 async function scanUpcomingFixtures() {
   const now = new Date();
@@ -518,14 +630,23 @@ async function syncAllStandingsOnceDaily() {
 
 // Ana Akıllı Döngü
 async function startAdaptiveSync() {
-  console.log('🚀 FootMetrics Akıllı Senkronizasyon (Football-Data + GOAL API) başlatıldı...');
+  console.log('🚀 FootMetrics Akıllı Senkronizasyon (Football-Data + GOAL API + WebSocket) başlatıldı...');
   await loadFixturesFromSupabase();
+
+  // Canlı gol tetikleyicisi WebSocket bağlantısını başlat
+  connectGoalWebSocket();
 
   while (true) {
     const now = Date.now();
     const todayStr = new Date().toISOString().slice(0, 10);
 
-    // GOAL API Katman 1 (Süper Lig, UEL, UECL, Uluslar Ligi) — 5 dk'da bir
+    // GOAL API canlı maç aboneliklerini 2 dk'da bir kontrol et
+    if (now - lastGoalLiveScan >= GOAL_LIVE_SCAN_INTERVAL_MS) {
+      await refreshGoalLiveSubscriptions();
+      lastGoalLiveScan = Date.now();
+    }
+
+    // GOAL API Katman 1 (Süper Lig, UEL, UECL, Uluslar Ligi) — 5 dk'da bir güvenlik kontrolü
     if (now - lastGoalTier1Sync >= GOAL_TIER1_INTERVAL_MS) {
       await syncGoalApiByTier(1);
       lastGoalTier1Sync = Date.now();
