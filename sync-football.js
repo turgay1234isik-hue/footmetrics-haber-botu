@@ -1,6 +1,7 @@
 // sync-football.js
 // Node 18+ yerleşik fetch kullanır, ekstra paket gerektirmez.
-// Render.com + UptimeRobot uyumlu 7/24 Akıllı Dinamik Güncelleme + CANLI PUAN DURUMU
+// Render.com + UptimeRobot uyumlu 7/24 Akıllı Dinamik Güncelleme
+// Football-Data (12 Büyük Lig) + GOAL API (Süper Lig, UEL, UECL, Dünya Ligleri - 4 Katmanlı Kota Korumalı)
 
 const http = require('http');
 const crypto = require('crypto');
@@ -11,7 +12,7 @@ const FOOTBALL_DATA_KEY = process.env.FOOTBALL_DATA_KEY;
 const GOAL_API_KEY = process.env.GOAL_API_KEY;
 const PORT = process.env.PORT || 3000;
 
-// Render'ın "No open ports detected" hatasını çözen ve UptimeRobot'un ping atacağı mini sunucu
+// Render health-check sunucusu
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('FootMetrics veri motoru aktif!');
@@ -22,6 +23,9 @@ http.createServer((req, res) => {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sha1 = (obj) => crypto.createHash('sha1').update(JSON.stringify(obj)).digest('hex');
 
+// ========================
+// 1. FOOTBALL-DATA LİGLERİ
+// ========================
 const LEAGUES = [
   { code: 'PL', name: 'Premier League' },
   { code: 'ELC', name: 'Championship' },
@@ -44,15 +48,80 @@ const DONE_STATUSES = new Set(['FINISHED', 'AWARDED', 'POSTPONED', 'CANCELLED'])
 const SAFE_REQ_PER_MIN = 9;
 const MIN_DELAY_MS = 7000;
 const PRE_MATCH_BUFFER_MS = 5 * 60 * 1000;
-const MATCH_DURATION_MS = 135 * 60 * 1000; // 2 saat 15 dk güvenlik sınırı
-const FIXTURE_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 saatte bir 3 günlük fikstür güncelle
+const MATCH_DURATION_MS = 135 * 60 * 1000;
+const FIXTURE_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000;
 
 let todayMatchesCache = [];
 let lastFixtureScanTime = 0;
 let lastSquadSyncDate = null;
 let lastFullStandingsDate = null;
 let remainingMinuteQuota = 10;
-const hashCache = new Map(); // leagueCode -> son puan durumu hash'i
+const hashCache = new Map();
+
+// ========================
+// 2. GOAL API LİGLERİ (Net ID'ler)
+// ========================
+const GOAL_LEAGUES = [
+  // Katman 1: Öncelikli / Sık Güncellenen
+  { id: 'cmr77dw0q00eprx06rqew3m48', name: 'Trendyol Süper Lig', tier: 1 },
+  { id: 'cmr77dw3900f6rx06tuqwft2d', name: 'UEFA Avrupa Ligi', tier: 1 },
+  { id: 'cmr77dw3900f9rx06laad8onf', name: 'UEFA Konferans Ligi', tier: 1 },
+  { id: 'cmr77dw4800fgrx06rwmig2h8', name: 'UEFA Uluslar Ligi', tier: 1 },
+
+  // Katman 4: Dünya Popüler Ligleri (Saatte 1 kez / günde 1 kez)
+  { id: 'cmr77dvtx009krx06tw1t8obh', name: 'MLS', tier: 4 },
+  { id: 'cmr77dvsv008srx06mier6t7r', name: 'Liga MX', tier: 4 },
+  { id: 'cmr77dx7h00rvrx060kholaxg', name: 'J1 League', tier: 4 },
+  { id: 'cmr77dvhg0019rx06c0fx6cwh', name: 'CONMEBOL Libertadores', tier: 4 },
+  { id: 'cmr77dvhh002wrx06ezrq4v7y', name: 'CONCACAF Uluslar Ligi', tier: 4 },
+  { id: 'cmr77dwv800nyrx06rv1cpvue', name: 'FIFA Kulüpler Dünya Kupası', tier: 4 }
+];
+
+const GOAL_DAILY_LIMIT = 900; // 1.000 limit için 100 güvenlik payı
+const GOAL_TIER1_INTERVAL_MS = 5 * 60 * 1000;   // 5 dk'da bir kontrol
+const GOAL_TIER4_INTERVAL_MS = 60 * 60 * 1000;  // 60 dk'da bir kontrol
+
+let goalQuotaDate = new Date().toISOString().slice(0, 10);
+let goalRequestsToday = 0;
+let lastGoalTier1Sync = 0;
+let lastGoalTier4Sync = 0;
+
+function canUseGoalApi() {
+  if (!GOAL_API_KEY) return false;
+  const todayStr = new Date().toISOString().slice(0, 10);
+  if (goalQuotaDate !== todayStr) {
+    goalQuotaDate = todayStr;
+    goalRequestsToday = 0;
+  }
+  return goalRequestsToday < GOAL_DAILY_LIMIT;
+}
+
+async function fetchGoalAPI(endpoint) {
+  if (!canUseGoalApi()) return null;
+  goalRequestsToday++;
+
+  try {
+    const res = await fetch(`https://api.goal-api.com/v1${endpoint}`, {
+      headers: { 'Authorization': `Bearer ${GOAL_API_KEY}` }
+    });
+
+    if (res.status === 429) {
+      console.warn('⚠️ [GOAL API] 429 limit uyarısı! 60 sn bekleniyor...');
+      await sleep(60000);
+      return null;
+    }
+
+    if (!res.ok) {
+      console.error(`❌ [GOAL API] Hata (${res.status}): ${endpoint}`);
+      return null;
+    }
+
+    return res.json();
+  } catch (err) {
+    console.error(`❌ [GOAL API] Bağlantı hatası (${endpoint}):`, err.message);
+    return null;
+  }
+}
 
 // Football-Data API isteği (429 + Header Kilidi korumalı)
 async function fetchFD(endpoint) {
@@ -80,7 +149,7 @@ async function fetchFD(endpoint) {
   return res.json();
 }
 
-// Supabase'e 3 günlük takvimi yaz (Restart sonrası unutulmaması için)
+// Supabase'e 3 günlük takvimi yaz
 async function upsertUpcomingWindows(matches) {
   if (!matches.length) return;
   const rows = matches.map((m) => ({
@@ -109,7 +178,7 @@ async function upsertUpcomingWindows(matches) {
   }
 }
 
-// Açılışta Supabase'den mevcut takvimi yükle (0 API isteği)
+// Açılışta Supabase'den mevcut takvimi yükle
 async function loadFixturesFromSupabase() {
   const now = Date.now();
   const minTime = new Date(now - 3 * 60 * 60 * 1000).toISOString();
@@ -135,46 +204,7 @@ async function loadFixturesFromSupabase() {
   }
 }
 
-// GOAL API Lig ID & Sezon Keşfi (Sadece açılışta 1 istek harcar)
-async function logGoalApiLeaguesOnce() {
-  if (!GOAL_API_KEY) {
-    console.warn('⚠️ GOAL_API_KEY tanımlı değil, keşif atlandı.');
-    return;
-  }
-
-  const TARGET_KEYWORDS = [
-    'super lig', 'süper lig', '1. lig', '2. lig', 'turkiye', 'turkey', 'ziraat', 'super kupa',
-    'europa league', 'conference league', 'nations league', 'super cup',
-    'libertadores', 'club world cup',
-    'saudi', 'mls', 'argentina', 'liga profesional', 'liga mx', 'j1', 'k league'
-  ];
-
-  try {
-    const res = await fetch('https://api.goal-api.com/v1/leagues', {
-      headers: { 'Authorization': `Bearer ${GOAL_API_KEY}` }
-    });
-
-    if (!res.ok) {
-      console.error(`❌ GOAL API /leagues hatası (${res.status}):`, await res.text());
-      return;
-    }
-
-    const json = await res.json();
-    const list = Array.isArray(json.data) ? json.data : [];
-    console.log(`\n🔎 [GOAL API] Toplam ${list.length} lig bulundu. Hedef eşleşmeler:`);
-    for (const l of list) {
-      const hay = `${l.name || ''} ${l.countryName || ''}`.toLowerCase();
-      if (TARGET_KEYWORDS.some((kw) => hay.includes(kw))) {
-        console.log(`   ID: ${l.id} | apiId: ${l.apiId} | ${l.countryName} - ${l.name} | Sezon: ${l.season}`);
-      }
-    }
-    console.log('🔎 [GOAL API] Keşif tamamlandı.\n');
-  } catch (err) {
-    console.error('❌ GOAL API keşif bağlantı hatası:', err.message);
-  }
-}
-
-// 1. Puan durumunu Supabase'e yaz
+// Puan durumunu Supabase'e yaz
 async function upsertStandings(rows) {
   if (!rows.length) return;
   const res = await fetch(`${SUPABASE_URL}/rest/v1/standings?on_conflict=league,team`, {
@@ -189,14 +219,13 @@ async function upsertStandings(rows) {
   });
 
   if (!res.ok) {
-    const errText = await res.text();
-    console.error('Standings yazma hatası:', res.status, errText);
+    console.error('Standings yazma hatası:', res.status, await res.text());
   } else {
     console.log(`✅ ${rows.length} takım standings tablosuna güncellendi.`);
   }
 }
 
-// 2. Oyuncuları Supabase'e yaz
+// Oyuncuları Supabase'e yaz
 async function upsertPlayers(rows) {
   if (!rows.length) return;
   const res = await fetch(`${SUPABASE_URL}/rest/v1/players?on_conflict=api_player_id`, {
@@ -211,21 +240,20 @@ async function upsertPlayers(rows) {
   });
 
   if (!res.ok) {
-    const errText = await res.text();
-    console.error('Players yazma hatası:', res.status, errText);
+    console.error('Players yazma hatası:', res.status, await res.text());
   } else {
     console.log(`✅ ${rows.length} oyuncu players tablosuna güncellendi.`);
   }
 }
 
-// 3. Canlı maçları çek (Tek istek - tüm ligler)
+// Canlı maçları çek (Football-Data — HALFTIME 400 hatası düzeltildi)
 async function fetchLiveMatches() {
-  const data = await fetchFD('/matches?status=IN_PLAY,PAUSED,HALFTIME');
+  const data = await fetchFD('/matches?status=IN_PLAY,PAUSED');
   if (!data || !Array.isArray(data.matches)) return [];
   return data.matches.filter((m) => LEAGUE_MAP[m.competition?.code]);
 }
 
-// 4. Tek ligin puan durumunu çek + varsa canlı maç skorlarını üstüne ekle (Hash kontrollü)
+// Football-Data tek lig puan durumu + canlı skor yansıtma
 async function syncLeagueStandings(code, liveMatches = []) {
   const leagueName = LEAGUE_MAP[code];
   if (!leagueName) return;
@@ -257,7 +285,6 @@ async function syncLeagueStandings(code, liveMatches = []) {
     }
   }
 
-  // Bu ligde oynanan canlı maçları tabloya yansıt
   const leagueLive = liveMatches.filter((m) => m.competition?.code === code);
   let appliedLive = 0;
 
@@ -299,11 +326,8 @@ async function syncLeagueStandings(code, liveMatches = []) {
     }
   }
 
-  // Hash kontrolü: Veri değişmediyse Supabase'e gereksiz UPDATE atma
   const newHash = sha1(rows);
-  if (hashCache.get(code) === newHash) {
-    return;
-  }
+  if (hashCache.get(code) === newHash) return;
 
   const liveTag = appliedLive > 0 ? ` (+${appliedLive} canlı maç eklendi)` : '';
   console.log(`🔄 [${new Date().toLocaleTimeString('tr-TR')}] ${leagueName}: ${rows.length} takım çekildi${liveTag} | Kalan kota: ${remainingMinuteQuota}`);
@@ -311,7 +335,81 @@ async function syncLeagueStandings(code, liveMatches = []) {
   hashCache.set(code, newHash);
 }
 
-// 5. Önümüzdeki 3 günü tara (UTC farkından maç kaçırmaz, sadece 1 istek)
+// GOAL API tek lig puan durumu çek + Supabase'e yaz (Esnek JSON eşleştirme + Hash kontrolü)
+async function syncGoalLeagueStandings(leagueObj) {
+  const json = await fetchGoalAPI(`/standings/${leagueObj.id}`);
+  if (!json || !json.data) return;
+
+  const rawList = Array.isArray(json.data)
+    ? json.data
+    : Array.isArray(json.data.standings)
+      ? json.data.standings
+      : Array.isArray(json.data.table)
+        ? json.data.table
+        : [];
+
+  if (!rawList.length) return;
+
+  const rows = [];
+  for (const item of rawList) {
+    // Eğer iç içe grup/tablo yapısıysa düzleştir
+    if (Array.isArray(item.table)) {
+      for (const t of item.table) {
+        const entry = mapGoalStandingRow(leagueObj.name, t, item.group || item.name || null);
+        if (entry) rows.push(entry);
+      }
+    } else {
+      const entry = mapGoalStandingRow(leagueObj.name, item, item.group || null);
+      if (entry) rows.push(entry);
+    }
+  }
+
+  if (!rows.length) return;
+
+  const hashKey = `goal:${leagueObj.id}`;
+  const newHash = sha1(rows);
+  if (hashCache.get(hashKey) === newHash) return;
+
+  console.log(`🌍 [GOAL API] ${leagueObj.name}: ${rows.length} takım güncellendi (Günlük istek: ${goalRequestsToday}/${GOAL_DAILY_LIMIT})`);
+  await upsertStandings(rows);
+  hashCache.set(hashKey, newHash);
+}
+
+function mapGoalStandingRow(leagueName, r, groupName) {
+  const teamName = r.team?.name || r.teamName || r.name;
+  if (!teamName) return null;
+
+  const gf = Number(r.goalsFor ?? r.gf ?? r.all?.goals?.for ?? 0);
+  const ga = Number(r.goalsAgainst ?? r.ga ?? r.all?.goals?.against ?? 0);
+  const gd = r.goalDifference ?? r.goalsDiff ?? r.gd ?? (gf - ga);
+
+  return {
+    league: leagueName,
+    team: teamName,
+    group_name: groupName || null,
+    played: Number(r.played ?? r.playedGames ?? r.all?.played ?? 0),
+    won: Number(r.won ?? r.win ?? r.all?.win ?? 0),
+    drawn: Number(r.drawn ?? r.draw ?? r.all?.draw ?? 0),
+    lost: Number(r.lost ?? r.lose ?? r.all?.lose ?? 0),
+    gf,
+    ga,
+    gd: Number(gd),
+    pts: Number(r.points ?? r.pts ?? 0)
+  };
+}
+
+// GOAL API Katmanlı Senkronizasyon
+async function syncGoalApiByTier(tier) {
+  if (!canUseGoalApi()) return;
+  const targets = GOAL_LEAGUES.filter((l) => l.tier === tier);
+  for (const l of targets) {
+    if (!canUseGoalApi()) break;
+    await syncGoalLeagueStandings(l);
+    await sleep(500);
+  }
+}
+
+// 3 günlük Football-Data fikstür taraması
 async function scanUpcomingFixtures() {
   const now = new Date();
   const dateFrom = now.toISOString().slice(0, 10);
@@ -330,7 +428,6 @@ async function scanUpcomingFixtures() {
   console.log(`🎯 Önümüzdeki 3 günde maçı olan ligler (${uniqueLeagues.length}): ${uniqueLeagues.join(', ') || 'YOK'}`);
 }
 
-// 6. O an aktif (canlı / başlamasına 5 dk kalmış) ligleri bul
 function getActiveLeagueCodes() {
   const now = Date.now();
   const activeSet = new Set();
@@ -348,7 +445,7 @@ function getActiveLeagueCodes() {
   return [...activeSet];
 }
 
-// 7. Oyuncu kadrolarını günde 1 kez güncelle
+// Günlük kadro senkronizasyonu (Football-Data)
 async function syncAllSquadsOnceDaily() {
   const todayStr = new Date().toISOString().slice(0, 10);
   if (lastSquadSyncDate === todayStr) return;
@@ -392,7 +489,7 @@ async function syncAllSquadsOnceDaily() {
   lastSquadSyncDate = todayStr;
 }
 
-// 8. Tüm liglerin puan durumunu günde 1 kez (ve açılışta) kesin olarak güncelle
+// Günlük tüm puan durumları (Football-Data)
 async function syncAllStandingsOnceDaily() {
   const todayStr = new Date().toISOString().slice(0, 10);
   if (lastFullStandingsDate === todayStr) return;
@@ -410,19 +507,26 @@ async function syncAllStandingsOnceDaily() {
 
 // Ana Akıllı Döngü
 async function startAdaptiveSync() {
-  console.log('🚀 FootMetrics Akıllı Senkronizasyon + Canlı Puan Durumu başlatıldı...');
-
-  // Açılışta önce Supabase'deki mevcut 3 günlük takvimi oku (restart koruması)
+  console.log('🚀 FootMetrics Akıllı Senkronizasyon (Football-Data + GOAL API) başlatıldı...');
   await loadFixturesFromSupabase();
-
-  // GOAL API lig ID'lerini ve güncel sezonu Render loglarına yazdır (1 istek)
-  await logGoalApiLeaguesOnce();
 
   while (true) {
     const now = Date.now();
     const todayStr = new Date().toISOString().slice(0, 10);
 
-    // Header Kilidi: Kalan istek 1 veya altına düştüyse 60 sn dinlen
+    // GOAL API Katman 1 (Süper Lig, UEL, UECL, Uluslar Ligi) — 5 dk'da bir
+    if (now - lastGoalTier1Sync >= GOAL_TIER1_INTERVAL_MS) {
+      await syncGoalApiByTier(1);
+      lastGoalTier1Sync = Date.now();
+    }
+
+    // GOAL API Katman 4 (Dünya Ligleri) — 60 dk'da bir
+    if (now - lastGoalTier4Sync >= GOAL_TIER4_INTERVAL_MS) {
+      await syncGoalApiByTier(4);
+      lastGoalTier4Sync = Date.now();
+    }
+
+    // Football-Data kota kilidi
     if (remainingMinuteQuota <= 1) {
       console.warn('🛑 [KOTA KILIDI] Kalan istek <= 1, 60 sn bekleniyor...');
       await sleep(60000);
@@ -430,12 +534,10 @@ async function startAdaptiveSync() {
       continue;
     }
 
-    // İlk açılışta veya 12 saatte bir 3 günlük fikstürü tara
     if (lastFixtureScanTime === 0 || now - lastFixtureScanTime >= FIXTURE_REFRESH_INTERVAL_MS) {
       await scanUpcomingFixtures();
     }
 
-    // Günde 1 kez tüm liglerin puan durumunu ve kadroları yenile
     if (lastFullStandingsDate !== todayStr) {
       await syncAllStandingsOnceDaily();
     }
@@ -447,16 +549,14 @@ async function startAdaptiveSync() {
     const N = activeLeagues.length;
 
     if (N === 0) {
-      console.log(`😴 [${new Date().toLocaleTimeString('tr-TR')}] Şu an aktif/canlı maç yok. Uyku modunda (60 sn sonra kontrol edilecek)...`);
+      console.log(`😴 [${new Date().toLocaleTimeString('tr-TR')}] Aktif Football-Data maçı yok. 60 sn sonra kontrol edilecek...`);
       await sleep(60 * 1000);
       continue;
     }
 
-    // Tur başında canlı skorları tek istekte çek
     const liveMatches = await fetchLiveMatches();
     await sleep(200);
 
-    // Aktif olan TÜM ligleri aynı anda (art arda 200ms arayla) çek
     console.log(`⚡ Aktif Lig (N=${N}): [${activeLeagues.join(', ')}] | Canlı maç: ${liveMatches.length}`);
     for (const code of activeLeagues) {
       await syncLeagueStandings(code, liveMatches);
@@ -464,7 +564,6 @@ async function startAdaptiveSync() {
       await sleep(200);
     }
 
-    // Altın Formül: Hepsini aynı anda çektikten sonra max(7, yuvarla(N * 60 / 9)) sn bekle
     const waitSeconds = Math.max(7, Math.round((N * 60) / SAFE_REQ_PER_MIN));
     console.log(`⏳ Sonraki tur ${waitSeconds} sn sonra.`);
     await sleep(waitSeconds * 1000);
