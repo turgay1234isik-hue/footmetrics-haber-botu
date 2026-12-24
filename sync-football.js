@@ -376,7 +376,9 @@ async function syncGoalLeagueStandings(leagueObj) {
         : [];
 
   if (!rawList.length) return;
-
+  
+console.log(`🔎 [${leagueObj.name}] rawList uzunluğu:`, rawList.length, JSON.stringify(rawList.map(x => ({ stage: x.stageName || x.name || x.group, season: x.season, len: x.table?.length }))));
+  
   // API birden fazla aşama/grup döndürdüyse (İskoçya, Avusturya, İsviçre, Yunanistan, Çekya vb.)
   // sadece ilk (ana/güncel) tabloyu al, playoff/alt grup karışmasını önle
   const targetList = Array.isArray(rawList[0]?.table) ? [rawList[0]] : rawList;
