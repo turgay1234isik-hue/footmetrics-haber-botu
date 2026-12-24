@@ -1,7 +1,7 @@
 // sync-football.js
 // Node 22/24 yerleşik fetch + WebSocket kullanır, ekstra paket gerektirmez.
 // Render.com + UptimeRobot uyumlu 7/24 Akıllı Dinamik Güncelleme
-// Football-Data (12 Büyük Lig) + GOAL API (Süper Lig, UEL, UECL, Dünya Ligleri + WebSocket Canlı Gol Tetikleyici)
+// Football-Data (12 Büyük Lig) + GOAL API (Süper Lig, UEL, UECL, Dünya Ligleri + Token'lı WebSocket Canlı Gol Tetikleyici)
 
 const http = require('http');
 const crypto = require('crypto');
@@ -80,10 +80,10 @@ const GOAL_LEAGUES = [
 const GOAL_LEAGUE_BY_ID = Object.fromEntries(GOAL_LEAGUES.map((l) => [l.id, l]));
 
 const GOAL_DAILY_LIMIT = 900; // 1.000 limit için 100 güvenlik payı
-const GOAL_TIER1_INTERVAL_MS = 5 * 60 * 1000;   // 5 dk'da bir güvenlik kontrolü
-const GOAL_TIER4_INTERVAL_MS = 60 * 60 * 1000;  // 60 dk'da bir kontrol
+const GOAL_TIER1_INTERVAL_MS = 5 * 60 * 1000;     // 5 dk'da bir güvenlik kontrolü
+const GOAL_TIER4_INTERVAL_MS = 60 * 60 * 1000;    // 60 dk'da bir kontrol
 const GOAL_LIVE_SCAN_INTERVAL_MS = 2 * 60 * 1000; // 2 dk'da bir canlı maç abonelik kontrolü
-const GOAL_WS_DEBOUNCE_MS = 15 * 1000;          // Aynı lig için 15 sn'de en fazla 1 puan durumu isteği
+const GOAL_WS_DEBOUNCE_MS = 15 * 1000;            // Aynı lig için 15 sn'de en fazla 1 puan durumu isteği
 
 let goalQuotaDate = new Date().toISOString().slice(0, 10);
 let goalRequestsToday = 0;
@@ -94,7 +94,7 @@ let lastGoalLiveScan = 0;
 // WebSocket Durumları
 let goalWs = null;
 let goalWsAuthed = false;
-const subscribedMatches = new Map(); // matchId -> leagueId
+const subscribedMatches = new Map();   // matchId -> leagueId
 const lastLeagueWsRefresh = new Map(); // leagueId -> timestamp
 
 function canUseGoalApi() {
@@ -431,17 +431,47 @@ async function syncGoalApiByTier(tier) {
 }
 
 // ========================
-// 3. GOAL API WEBSOCKET (CANLI GOL TETİKLEYİCİSİ)
+// 3. GOAL API WEBSOCKET (TOKEN'LI CANLI GOL TETİKLEYİCİSİ)
 // ========================
-function connectGoalWebSocket() {
+async function connectGoalWebSocket() {
   if (!GOAL_API_KEY) return;
   if (typeof WebSocket === 'undefined') {
     console.warn('⚠️ Bu Node.js sürümünde yerleşik WebSocket bulunamadı.');
     return;
   }
 
+  // Adım 1: Tek kullanımlık 60 sn'lik WS token al
+  let wsToken = null;
   try {
-    goalWs = new WebSocket('wss://api.goal-api.com/ws');
+    const tokenRes = await fetch('https://api.goal-api.com/v1/ws/token', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${GOAL_API_KEY}` }
+    });
+
+    if (!tokenRes.ok) {
+      const errText = await tokenRes.text();
+      console.error(`❌ [GOAL WS] Token alınamadı (${tokenRes.status}):`, errText);
+      // Free planda kapalıysa logu şişirmemek için 10 dk sonra tekrar dene
+      setTimeout(connectGoalWebSocket, tokenRes.status === 403 ? 10 * 60 * 1000 : 30 * 1000);
+      return;
+    }
+
+    const tokenJson = await tokenRes.json();
+    wsToken = tokenJson?.data?.token;
+    if (!wsToken) {
+      console.error('❌ [GOAL WS] Token yanıtı boş geldi:', tokenJson);
+      setTimeout(connectGoalWebSocket, 30 * 1000);
+      return;
+    }
+  } catch (err) {
+    console.error('❌ [GOAL WS] Token istek hatası:', err.message);
+    setTimeout(connectGoalWebSocket, 30 * 1000);
+    return;
+  }
+
+  // Adım 2: Token ile WebSocket'e bağlan
+  try {
+    goalWs = new WebSocket(`wss://api.goal-api.com/ws?wsToken=${encodeURIComponent(wsToken)}`);
   } catch (err) {
     console.error('❌ [GOAL WS] Başlatma hatası:', err.message);
     setTimeout(connectGoalWebSocket, 15000);
@@ -449,9 +479,9 @@ function connectGoalWebSocket() {
   }
 
   goalWs.addEventListener('open', () => {
-    console.log('🔌 [GOAL WS] Bağlandı, kimlik doğrulanıyor...');
+    console.log('🔌 [GOAL WS] Bağlandı, token ile kimlik doğrulanıyor...');
     goalWsAuthed = false;
-    goalWs.send(JSON.stringify({ type: 'auth', apiKey: GOAL_API_KEY }));
+    goalWs.send(JSON.stringify({ type: 'auth', token: wsToken }));
   });
 
   goalWs.addEventListener('message', async (event) => {
@@ -465,7 +495,6 @@ function connectGoalWebSocket() {
     if (msg.type === 'auth_success') {
       goalWsAuthed = true;
       console.log('✅ [GOAL WS] Kimlik doğrulandı! Canlı maç abonelikleri aktif.');
-      // Bağlantı yenilendiyse mevcut abonelikleri tekrar gönder
       for (const matchId of subscribedMatches.keys()) {
         goalWs.send(JSON.stringify({ type: 'subscribe', resource: 'match', matchId }));
       }
@@ -494,7 +523,7 @@ function connectGoalWebSocket() {
 
   goalWs.addEventListener('close', () => {
     goalWsAuthed = false;
-    console.warn('⚠️ [GOAL WS] Bağlantı koptu. 15 sn sonra tekrar bağlanılacak...');
+    console.warn('⚠️ [GOAL WS] Bağlantı koptu. 15 sn sonra yeni token ile tekrar bağlanılacak...');
     setTimeout(connectGoalWebSocket, 15000);
   });
 
