@@ -1,7 +1,8 @@
 // sync-football.js
 // Node 22/24 yerleşik fetch kullanır, ekstra paket gerektirmez.
 // Render.com + UptimeRobot uyumlu 7/24 Akıllı Dinamik Güncelleme
-// Football-Data (12 Büyük Lig) + GOAL API (31 Lig/Turnuva + Kadro/Oyuncu Senkronizasyonu)
+// Football-Data (12 Büyük Lig) + GOAL API (31 Lig/Turnuva + Parçalı Kadro Senkronizasyonu)
+// PROJECT_RULES.md (Faz 1: 0 TL Bütçe) uyumlu
 
 const http = require('http');
 const crypto = require('crypto');
@@ -62,13 +63,13 @@ const hashCache = new Map();
 // 2. GOAL API LİGLERİ (Net ID'ler - 31 Lig)
 // ========================
 const GOAL_LEAGUES = [
-  // Tier 1 (Öncelikli - 5 dk'da bir)
+  // Tier 1 (Öncelikli - 15 dk'da bir)
   { id: 'cmr77dw0q00eprx06rqew3m48', name: 'Trendyol Süper Lig', tier: 1 },
   { id: 'cmr77dw3900f6rx06tuqwft2d', name: 'UEFA Avrupa Ligi', tier: 1 },
   { id: 'cmr77dw3900f9rx06laad8onf', name: 'UEFA Konferans Ligi', tier: 1 },
   { id: 'cmr77dw4800fgrx06rwmig2h8', name: 'UEFA Uluslar Ligi', tier: 1 },
 
-  // Tier 4 (Alt Ligler & Dünya Ligleri - Saatlik)
+  // Tier 4 (Alt Ligler & Dünya Ligleri - 2 saatte bir)
   { id: 'cmr77dw0q00eqrx06ekzy1wgb', name: 'Trendyol 1. Lig', tier: 4 },
   { id: 'cmr77dw0q00errx0657hn088m', name: 'TFF 2. Lig', tier: 4 },
   { id: 'cmr77dvnt006orx06io7l06lv', name: 'La Liga 2', tier: 4 },
@@ -82,7 +83,7 @@ const GOAL_LEAGUES = [
   { id: 'cmr77dvhh002wrx06ezrq4v7y', name: 'CONCACAF Uluslar Ligi', tier: 4 },
   { id: 'cmr77dwv800nyrx06rv1cpvue', name: 'FIFA Kulüpler Dünya Kupası', tier: 4 },
 
-  // Eklenen 15 Avrupa Üst Ligi (Tier 4 - Saatlik)
+  // Eklenen 15 Avrupa Üst Ligi (Tier 4 - 2 saatte bir)
   { id: 'cmr77dw9g00gvrx06jlglb47m', name: 'Belçika Pro League', tier: 4 },
   { id: 'cmr77dwe100j5rx064jkxo63c', name: 'İskoçya Premiership', tier: 4 },
   { id: 'cmr77dvjm005brx062i1cpb4k', name: 'Avusturya Bundesliga', tier: 4 },
@@ -101,22 +102,31 @@ const GOAL_LEAGUES = [
 ];
 
 const GOAL_DAILY_LIMIT = 900;
-const GOAL_TIER1_INTERVAL_MS = 5 * 60 * 1000;
-const GOAL_TIER4_INTERVAL_MS = 60 * 60 * 1000;
+const GOAL_MAX_TEAMS_PER_DAY = 300; // Günlük kotayı korumak için günde max 300 takım tara
+const GOAL_TIER1_INTERVAL_MS = 15 * 60 * 1000;      // 15 dk
+const GOAL_TIER4_INTERVAL_MS = 2 * 60 * 60 * 1000;  // 2 saat
 
 let goalQuotaDate = new Date().toISOString().slice(0, 10);
 let goalRequestsToday = 0;
+let goalConsecutive429 = 0;
+let goalBlockedUntil = 0;
 let lastGoalTier1Sync = 0;
 let lastGoalTier4Sync = 0;
 let lastGoalSquadSyncDate = null;
+let goalSquadCursor = 0; // Kaldığı yerden devam eden takım indeksi
 const goalTeamCache = new Map(); // leagueId -> Map(teamId -> teamName)
 
 function canUseGoalApi() {
   if (!GOAL_API_KEY) return false;
+  const now = Date.now();
+  if (now < goalBlockedUntil) return false;
+
   const todayStr = new Date().toISOString().slice(0, 10);
   if (goalQuotaDate !== todayStr) {
     goalQuotaDate = todayStr;
     goalRequestsToday = 0;
+    goalConsecutive429 = 0;
+    goalBlockedUntil = 0;
   }
   return goalRequestsToday < GOAL_DAILY_LIMIT;
 }
@@ -127,14 +137,24 @@ async function fetchGoalAPI(endpoint) {
 
   try {
     const res = await fetch(`https://api.goal-api.com/v1${endpoint}`, {
-      headers: { 'Authorization': `Bearer ${GOAL_API_KEY}` }
+      headers: { 'Authorization': `Bearer ${GOAL_API_KEY}` },
+      signal: AbortSignal.timeout(15000)
     });
 
     if (res.status === 429) {
-      console.warn('⚠️ [GOAL API] 429 limit uyarısı! 60 sn bekleniyor...');
+      goalConsecutive429++;
+      if (goalConsecutive429 >= 3) {
+        console.warn('🛑 [GOAL API] Üst üste 3 kez 429 alındı! 1 saat duraklatılıyor...');
+        goalBlockedUntil = Date.now() + 60 * 60 * 1000;
+        goalConsecutive429 = 0;
+        return null;
+      }
+      console.warn(`⚠️ [GOAL API] 429 limit uyarısı (${goalConsecutive429}/3)! 60 sn bekleniyor...`);
       await sleep(60000);
       return null;
     }
+
+    goalConsecutive429 = 0;
 
     if (!res.ok) {
       console.error(`❌ [GOAL API] Hata (${res.status}): ${endpoint}`);
@@ -148,30 +168,36 @@ async function fetchGoalAPI(endpoint) {
   }
 }
 
-// Football-Data API isteği (429 + Header Kilidi korumalı)
+// Football-Data API isteği (429 + Header Kilidi + Timeout korumalı)
 async function fetchFD(endpoint) {
-  const res = await fetch(`https://api.football-data.org/v4${endpoint}`, {
-    headers: { 'X-Auth-Token': FOOTBALL_DATA_KEY }
-  });
+  try {
+    const res = await fetch(`https://api.football-data.org/v4${endpoint}`, {
+      headers: { 'X-Auth-Token': FOOTBALL_DATA_KEY },
+      signal: AbortSignal.timeout(15000)
+    });
 
-  const avail = res.headers.get('x-requests-available-minute');
-  if (avail !== null) {
-    remainingMinuteQuota = Number(avail);
-  }
+    const avail = res.headers.get('x-requests-available-minute');
+    if (avail !== null) {
+      remainingMinuteQuota = Number(avail);
+    }
 
-  if (res.status === 429) {
-    console.warn('⚠️ 429 limit uyarısı! 60 sn bekleniyor...');
-    remainingMinuteQuota = 0;
-    await sleep(60000);
+    if (res.status === 429) {
+      console.warn('⚠️ 429 limit uyarısı! 60 sn bekleniyor...');
+      remainingMinuteQuota = 0;
+      await sleep(60000);
+      return null;
+    }
+
+    if (!res.ok) {
+      console.error(`API Hatası (${res.status}): ${endpoint}`);
+      return null;
+    }
+
+    return res.json();
+  } catch (err) {
+    console.error(`❌ [Football-Data] Bağlantı hatası (${endpoint}):`, err.message);
     return null;
   }
-
-  if (!res.ok) {
-    console.error(`API Hatası (${res.status}): ${endpoint}`);
-    return null;
-  }
-
-  return res.json();
 }
 
 async function upsertUpcomingWindows(matches) {
@@ -184,46 +210,56 @@ async function upsertUpcomingWindows(matches) {
     updated_at: new Date().toISOString()
   }));
 
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/upcoming_windows?on_conflict=match_id`, {
-    method: 'POST',
-    headers: {
-      'apikey': SUPABASE_SERVICE_KEY,
-      'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
-      'Content-Type': 'application/json',
-      'Prefer': 'resolution=merge-duplicates'
-    },
-    body: JSON.stringify(rows)
-  });
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/upcoming_windows?on_conflict=match_id`, {
+      method: 'POST',
+      headers: {
+        'apikey': SUPABASE_SERVICE_KEY,
+        'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
+        'Content-Type': 'application/json',
+        'Prefer': 'resolution=merge-duplicates'
+      },
+      body: JSON.stringify(rows),
+      signal: AbortSignal.timeout(15000)
+    });
 
-  if (!res.ok) {
-    console.error('upcoming_windows yazma hatası:', res.status, await res.text());
-  } else {
-    console.log(`✅ ${rows.length} maç upcoming_windows tablosuna kaydedildi.`);
+    if (!res.ok) {
+      console.error('upcoming_windows yazma hatası:', res.status, await res.text());
+    } else {
+      console.log(`✅ ${rows.length} maç upcoming_windows tablosuna kaydedildi.`);
+    }
+  } catch (err) {
+    console.error('upcoming_windows bağlantı hatası:', err.message);
   }
 }
 
 async function loadFixturesFromSupabase() {
-  const now = Date.now();
-  const minTime = new Date(now - 3 * 60 * 60 * 1000).toISOString();
-  const res = await fetch(
-    `${SUPABASE_URL}/rest/v1/upcoming_windows?utc_date=gte.${encodeURIComponent(minTime)}&select=match_id,competition_code,utc_date,status`,
-    {
-      headers: {
-        'apikey': SUPABASE_SERVICE_KEY,
-        'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`
+  try {
+    const now = Date.now();
+    const minTime = new Date(now - 3 * 60 * 60 * 1000).toISOString();
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/upcoming_windows?utc_date=gte.${encodeURIComponent(minTime)}&select=match_id,competition_code,utc_date,status`,
+      {
+        headers: {
+          'apikey': SUPABASE_SERVICE_KEY,
+          'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`
+        },
+        signal: AbortSignal.timeout(15000)
       }
+    );
+    if (!res.ok) return;
+    const data = await res.json();
+    if (Array.isArray(data) && data.length > 0) {
+      todayMatchesCache = data.map((r) => ({
+        id: r.match_id,
+        competition: { code: r.competition_code },
+        utcDate: r.utc_date,
+        status: r.status
+      }));
+      console.log(`📥 Supabase'den ${todayMatchesCache.length} kayıtlı maç yüklendi (0 API isteği).`);
     }
-  );
-  if (!res.ok) return;
-  const data = await res.json();
-  if (Array.isArray(data) && data.length > 0) {
-    todayMatchesCache = data.map((r) => ({
-      id: r.match_id,
-      competition: { code: r.competition_code },
-      utcDate: r.utc_date,
-      status: r.status
-    }));
-    console.log(`📥 Supabase'den ${todayMatchesCache.length} kayıtlı maç yüklendi (0 API isteği).`);
+  } catch (err) {
+    console.error('Supabase fikstür okuma hatası:', err.message);
   }
 }
 
@@ -240,41 +276,51 @@ async function upsertStandings(rows) {
   }
   const uniqueRows = Array.from(dedupedMap.values());
 
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/standings?on_conflict=league,team`, {
-    method: 'POST',
-    headers: {
-      'apikey': SUPABASE_SERVICE_KEY,
-      'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
-      'Content-Type': 'application/json',
-      'Prefer': 'resolution=merge-duplicates'
-    },
-    body: JSON.stringify(uniqueRows)
-  });
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/standings?on_conflict=league,team`, {
+      method: 'POST',
+      headers: {
+        'apikey': SUPABASE_SERVICE_KEY,
+        'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
+        'Content-Type': 'application/json',
+        'Prefer': 'resolution=merge-duplicates'
+      },
+      body: JSON.stringify(uniqueRows),
+      signal: AbortSignal.timeout(15000)
+    });
 
-  if (!res.ok) {
-    console.error('Standings yazma hatası:', res.status, await res.text());
-  } else {
-    console.log(`✅ ${uniqueRows.length} takım standings tablosuna güncellendi.`);
+    if (!res.ok) {
+      console.error('Standings yazma hatası:', res.status, await res.text());
+    } else {
+      console.log(`✅ ${uniqueRows.length} takım standings tablosuna güncellendi.`);
+    }
+  } catch (err) {
+    console.error('Standings bağlantı hatası:', err.message);
   }
 }
 
 async function upsertPlayers(rows) {
   if (!rows.length) return;
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/players?on_conflict=api_player_id`, {
-    method: 'POST',
-    headers: {
-      'apikey': SUPABASE_SERVICE_KEY,
-      'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
-      'Content-Type': 'application/json',
-      'Prefer': 'resolution=merge-duplicates'
-    },
-    body: JSON.stringify(rows)
-  });
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/players?on_conflict=api_player_id`, {
+      method: 'POST',
+      headers: {
+        'apikey': SUPABASE_SERVICE_KEY,
+        'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
+        'Content-Type': 'application/json',
+        'Prefer': 'resolution=merge-duplicates'
+      },
+      body: JSON.stringify(rows),
+      signal: AbortSignal.timeout(15000)
+    });
 
-  if (!res.ok) {
-    console.error('Players yazma hatası:', res.status, await res.text());
-  } else {
-    console.log(`✅ ${rows.length} oyuncu players tablosuna güncellendi.`);
+    if (!res.ok) {
+      console.error('Players yazma hatası:', res.status, await res.text());
+    } else {
+      console.log(`✅ ${rows.length} oyuncu players tablosuna güncellendi.`);
+    }
+  } catch (err) {
+    console.error('Players bağlantı hatası:', err.message);
   }
 }
 
@@ -385,7 +431,6 @@ async function syncGoalLeagueStandings(leagueObj) {
     return st === 'current' || st === 'regular season';
   });
 
-  // Eğer ligde "Current"/"Regular season" etiketi varsa sadece onları al, yoksa tüm listeyi al
   const targetList = currentOnly.length > 0 ? currentOnly : rawList;
 
   const rows = [];
@@ -540,46 +585,63 @@ async function syncGoalSquadsOnceDaily() {
   const todayStr = new Date().toISOString().slice(0, 10);
   if (lastGoalSquadSyncDate === todayStr || !canUseGoalApi()) return;
 
-  console.log(`\n🌍👥 [${todayStr}] GOAL API kadro/oyuncu senkronizasyonu başlıyor...`);
+  // Tüm takımları düz listeye al (tekrarsız)
+  const allTeams = [];
+  const seenTeamIds = new Set();
+  for (const league of GOAL_LEAGUES) {
+    const teamMap = goalTeamCache.get(league.id);
+    if (!teamMap) continue;
+    for (const [teamId, teamName] of teamMap.entries()) {
+      if (seenTeamIds.has(teamId)) continue;
+      seenTeamIds.add(teamId);
+      allTeams.push({ teamId, teamName, leagueName: league.name });
+    }
+  }
+
+  if (!allTeams.length) return;
+
+  if (goalSquadCursor >= allTeams.length) {
+    goalSquadCursor = 0;
+  }
+
+  const batch = allTeams.slice(goalSquadCursor, goalSquadCursor + GOAL_MAX_TEAMS_PER_DAY);
+  console.log(`\n🌍👥 [${todayStr}] GOAL API parçalı kadro taraması başlıyor (${goalSquadCursor + 1}-${goalSquadCursor + batch.length} / ${allTeams.length} takım)...`);
+
   const goalPlayersMap = new Map();
   let scannedTeams = 0;
 
-  for (const league of GOAL_LEAGUES) {
-    const teamMap = goalTeamCache.get(league.id);
-    if (!teamMap || teamMap.size === 0) continue;
-
-    for (const [teamId, teamName] of teamMap.entries()) {
-      if (!canUseGoalApi()) {
-        console.warn('🛑 [GOAL API] Günlük kota sınırına yaklaşıldı, kadro taraması durduruldu.');
-        break;
-      }
-
-      const json = await fetchGoalAPI(`/teams/${encodeURIComponent(teamId)}/players`);
-      const list = Array.isArray(json?.data)
-        ? json.data
-        : Array.isArray(json)
-          ? json
-          : [];
-
-      for (const p of list) {
-        if (!p?.id || !p?.name) continue;
-        const apiId = `goal_${p.id}`;
-        goalPlayersMap.set(apiId, {
-          api_player_id: apiId,
-          name: p.name,
-          club_api_id: null,
-          club_name: teamName,
-          league_code: league.name,
-          position: p.position || 'Bilinmiyor',
-          birth_date: p.dateOfBirth || p.birthDate || null,
-          nationality: p.nationality || p.country || null,
-          updated_at: new Date().toISOString()
-        });
-      }
-
-      scannedTeams++;
-      await sleep(500);
+  for (const { teamId, teamName, leagueName } of batch) {
+    if (!canUseGoalApi()) {
+      console.warn('🛑 [GOAL API] Günlük kota/limit sınırına ulaşıldı, kadro taraması durduruldu.');
+      break;
     }
+
+    const json = await fetchGoalAPI(`/teams/${encodeURIComponent(teamId)}/players`);
+    const list = Array.isArray(json?.data)
+      ? json.data
+      : Array.isArray(json)
+        ? json
+        : [];
+
+    for (const p of list) {
+      if (!p?.id || !p?.name) continue;
+      const apiId = `goal_${p.id}`;
+      goalPlayersMap.set(apiId, {
+        api_player_id: apiId,
+        name: p.name,
+        club_api_id: null,
+        club_name: teamName,
+        league_code: leagueName,
+        position: p.position || 'Bilinmiyor',
+        birth_date: p.dateOfBirth || p.birthDate || null,
+        nationality: p.nationality || p.country || null,
+        updated_at: new Date().toISOString()
+      });
+    }
+
+    scannedTeams++;
+    goalSquadCursor++;
+    await sleep(6500);
   }
 
   const allGoalPlayers = Array.from(goalPlayersMap.values());
@@ -588,7 +650,7 @@ async function syncGoalSquadsOnceDaily() {
     await upsertPlayers(allGoalPlayers.slice(i, i + chunkSize));
   }
 
-  console.log(`✅ [GOAL API] Toplam ${scannedTeams} takım tarandı, ${allGoalPlayers.length} oyuncu kaydedildi.`);
+  console.log(`✅ [GOAL API] Bugün ${scannedTeams} takım tarandı, ${allGoalPlayers.length} oyuncu kaydedildi. Sonraki başlangıç indeksi: ${goalSquadCursor}/${allTeams.length}`);
   lastGoalSquadSyncDate = todayStr;
 }
 
