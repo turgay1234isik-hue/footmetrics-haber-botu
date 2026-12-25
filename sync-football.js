@@ -454,7 +454,7 @@ async function syncGoalApiByTier(tier) {
   for (const l of targets) {
     if (!canUseGoalApi()) break;
     await syncGoalLeagueStandings(l);
-    await sleep(500);
+    await sleep(6500);
   }
 }
 
