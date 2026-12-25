@@ -1,7 +1,7 @@
 // sync-football.js
 // Node 22/24 yerleşik fetch kullanır, ekstra paket gerektirmez.
 // Render.com + UptimeRobot uyumlu 7/24 Akıllı Dinamik Güncelleme
-// Football-Data (12 Büyük Lig) + GOAL API (31 Lig/Turnuva)
+// Football-Data (12 Büyük Lig) + GOAL API (31 Lig/Turnuva + Kadro/Oyuncu Senkronizasyonu)
 
 const http = require('http');
 const crypto = require('crypto');
@@ -108,6 +108,8 @@ let goalQuotaDate = new Date().toISOString().slice(0, 10);
 let goalRequestsToday = 0;
 let lastGoalTier1Sync = 0;
 let lastGoalTier4Sync = 0;
+let lastGoalSquadSyncDate = null;
+const goalTeamCache = new Map(); // leagueId -> Map(teamId -> teamName)
 
 function canUseGoalApi() {
   if (!GOAL_API_KEY) return false;
@@ -387,18 +389,26 @@ async function syncGoalLeagueStandings(leagueObj) {
   const targetList = currentOnly.length > 0 ? currentOnly : rawList;
 
   const rows = [];
+  const teamMap = goalTeamCache.get(leagueObj.id) || new Map();
+
   for (const item of targetList) {
-    if (Array.isArray(item.table)) {
-      for (const t of item.table) {
-        const entry = mapGoalStandingRow(leagueObj.name, t, item.group || item.name || item.stageName || null);
-        if (entry) rows.push(entry);
+    const listToLoop = Array.isArray(item.table) ? item.table : [item];
+    for (const t of listToLoop) {
+      const tId = t.team?.id || t.teamId;
+      const tName = t.team?.name || t.teamName || t.name;
+      if (tId && tName) {
+        teamMap.set(String(tId), tName);
       }
-    } else {
-      const entry = mapGoalStandingRow(leagueObj.name, item, item.group || item.stageName || null);
+      const entry = mapGoalStandingRow(
+        leagueObj.name,
+        t,
+        item.group || item.name || item.stageName || null
+      );
       if (entry) rows.push(entry);
     }
   }
 
+  goalTeamCache.set(leagueObj.id, teamMap);
   if (!rows.length) return;
 
   const hashKey = `goal:${leagueObj.id}`;
@@ -526,6 +536,62 @@ async function syncAllSquadsOnceDaily() {
   lastSquadSyncDate = todayStr;
 }
 
+async function syncGoalSquadsOnceDaily() {
+  const todayStr = new Date().toISOString().slice(0, 10);
+  if (lastGoalSquadSyncDate === todayStr || !canUseGoalApi()) return;
+
+  console.log(`\n🌍👥 [${todayStr}] GOAL API kadro/oyuncu senkronizasyonu başlıyor...`);
+  const goalPlayersMap = new Map();
+  let scannedTeams = 0;
+
+  for (const league of GOAL_LEAGUES) {
+    const teamMap = goalTeamCache.get(league.id);
+    if (!teamMap || teamMap.size === 0) continue;
+
+    for (const [teamId, teamName] of teamMap.entries()) {
+      if (!canUseGoalApi()) {
+        console.warn('🛑 [GOAL API] Günlük kota sınırına yaklaşıldı, kadro taraması durduruldu.');
+        break;
+      }
+
+      const json = await fetchGoalAPI(`/teams/${encodeURIComponent(teamId)}/players`);
+      const list = Array.isArray(json?.data)
+        ? json.data
+        : Array.isArray(json)
+          ? json
+          : [];
+
+      for (const p of list) {
+        if (!p?.id || !p?.name) continue;
+        const apiId = `goal_${p.id}`;
+        goalPlayersMap.set(apiId, {
+          api_player_id: apiId,
+          name: p.name,
+          club_api_id: null,
+          club_name: teamName,
+          league_code: league.name,
+          position: p.position || 'Bilinmiyor',
+          birth_date: p.dateOfBirth || p.birthDate || null,
+          nationality: p.nationality || p.country || null,
+          updated_at: new Date().toISOString()
+        });
+      }
+
+      scannedTeams++;
+      await sleep(500);
+    }
+  }
+
+  const allGoalPlayers = Array.from(goalPlayersMap.values());
+  const chunkSize = 500;
+  for (let i = 0; i < allGoalPlayers.length; i += chunkSize) {
+    await upsertPlayers(allGoalPlayers.slice(i, i + chunkSize));
+  }
+
+  console.log(`✅ [GOAL API] Toplam ${scannedTeams} takım tarandı, ${allGoalPlayers.length} oyuncu kaydedildi.`);
+  lastGoalSquadSyncDate = todayStr;
+}
+
 async function syncAllStandingsOnceDaily() {
   const todayStr = new Date().toISOString().slice(0, 10);
   if (lastFullStandingsDate === todayStr) return;
@@ -575,6 +641,9 @@ async function startAdaptiveSync() {
     }
     if (lastSquadSyncDate !== todayStr) {
       await syncAllSquadsOnceDaily();
+    }
+    if (lastGoalSquadSyncDate !== todayStr && goalTeamCache.size > 0) {
+      await syncGoalSquadsOnceDaily();
     }
 
     const activeLeagues = getActiveLeagueCodes();
