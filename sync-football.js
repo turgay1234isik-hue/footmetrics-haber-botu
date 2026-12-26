@@ -1,7 +1,7 @@
 // sync-football.js
 // Node 22/24 yerleşik fetch kullanır, ekstra paket gerektirmez.
 // Render.com + UptimeRobot uyumlu 7/24 Akıllı Dinamik Güncelleme
-// Football-Data (12 Büyük Lig) + GOAL API (31 Lig/Turnuva + Parçalı Kadro Senkronizasyonu)
+// Football-Data (12 Büyük Lig) + GOAL API (31 Lig/Turnuva + Öncelikli & Eksik-Odaklı Kadro Senkronizasyonu)
 // PROJECT_RULES.md (Faz 1: 0 TL Bütçe) uyumlu
 
 const http = require('http');
@@ -102,9 +102,9 @@ const GOAL_LEAGUES = [
 ];
 
 const GOAL_DAILY_LIMIT = 900;
-const GOAL_MAX_TEAMS_PER_DAY = 300; // Günlük kotayı korumak için günde max 300 takım tara
-const GOAL_TIER1_INTERVAL_MS = 15 * 60 * 1000;      // 15 dk
-const GOAL_TIER4_INTERVAL_MS = 2 * 60 * 60 * 1000;  // 2 saat
+const GOAL_MAX_TEAMS_PER_DAY = 300;
+const GOAL_TIER1_INTERVAL_MS = 15 * 60 * 1000;
+const GOAL_TIER4_INTERVAL_MS = 2 * 60 * 60 * 1000;
 
 let goalQuotaDate = new Date().toISOString().slice(0, 10);
 let goalRequestsToday = 0;
@@ -113,7 +113,6 @@ let goalBlockedUntil = 0;
 let lastGoalTier1Sync = 0;
 let lastGoalTier4Sync = 0;
 let lastGoalSquadSyncDate = null;
-let goalSquadCursor = 0; // Kaldığı yerden devam eden takım indeksi
 const goalTeamCache = new Map(); // leagueId -> Map(teamId -> teamName)
 
 function canUseGoalApi() {
@@ -168,7 +167,6 @@ async function fetchGoalAPI(endpoint) {
   }
 }
 
-// Football-Data API isteği (429 + Header Kilidi + Timeout korumalı)
 async function fetchFD(endpoint) {
   try {
     const res = await fetch(`https://api.football-data.org/v4${endpoint}`, {
@@ -261,6 +259,33 @@ async function loadFixturesFromSupabase() {
   } catch (err) {
     console.error('Supabase fikstür okuma hatası:', err.message);
   }
+}
+
+// Supabase'de zaten GOAL API oyuncusu bulunan kulüp adlarını çeker (0 dış API isteği)
+async function loadSyncedGoalClubNames() {
+  const clubSet = new Set();
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/players?api_player_id=like.goal_*&select=club_name&limit=20000`,
+      {
+        headers: {
+          'apikey': SUPABASE_SERVICE_KEY,
+          'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`
+        },
+        signal: AbortSignal.timeout(15000)
+      }
+    );
+    if (!res.ok) return clubSet;
+    const data = await res.json();
+    if (Array.isArray(data)) {
+      for (const row of data) {
+        if (row.club_name) clubSet.add(row.club_name.toLowerCase().trim());
+      }
+    }
+  } catch (err) {
+    console.error('Supabase synced goal clubs okuma hatası:', err.message);
+  }
+  return clubSet;
 }
 
 async function upsertStandings(rows) {
@@ -425,7 +450,6 @@ async function syncGoalLeagueStandings(leagueObj) {
 
   if (!rawList.length) return;
 
-  // Sadece güncel normal sezonu ("Current" veya "Regular season") filtrele
   const currentOnly = rawList.filter((item) => {
     const st = String(item.stageName || item.name || item.group || '').toLowerCase();
     return st === 'current' || st === 'regular season';
@@ -552,9 +576,10 @@ async function syncAllSquadsOnceDaily() {
       for (const team of teamData.teams) {
         if (!Array.isArray(team.squad)) continue;
         for (const p of team.squad) {
-          if (NATIONAL_CODES.has(l.code) && playerMap.has(p.id)) continue;
-          playerMap.set(p.id, {
-            api_player_id: p.id,
+          const strId = String(p.id);
+          if (NATIONAL_CODES.has(l.code) && playerMap.has(strId)) continue;
+          playerMap.set(strId, {
+            api_player_id: strId,
             name: p.name,
             club_api_id: team.id,
             club_name: team.name,
@@ -585,27 +610,33 @@ async function syncGoalSquadsOnceDaily() {
   const todayStr = new Date().toISOString().slice(0, 10);
   if (lastGoalSquadSyncDate === todayStr || !canUseGoalApi()) return;
 
-  // Tüm takımları düz listeye al (tekrarsız)
+  // Tier 1 ligler önce gelecek şekilde sırala
+  const sortedLeagues = [...GOAL_LEAGUES].sort((a, b) => a.tier - b.tier);
+
   const allTeams = [];
   const seenTeamIds = new Set();
-  for (const league of GOAL_LEAGUES) {
+  for (const league of sortedLeagues) {
     const teamMap = goalTeamCache.get(league.id);
     if (!teamMap) continue;
     for (const [teamId, teamName] of teamMap.entries()) {
       if (seenTeamIds.has(teamId)) continue;
       seenTeamIds.add(teamId);
-      allTeams.push({ teamId, teamName, leagueName: league.name });
+      allTeams.push({ teamId, teamName, leagueName: league.name, tier: league.tier });
     }
   }
 
   if (!allTeams.length) return;
 
-  if (goalSquadCursor >= allTeams.length) {
-    goalSquadCursor = 0;
-  }
+  // Supabase'de zaten kadrosu olan GOAL takımlarını atla (restart sonrası kaldığı yerden devam eder)
+  const syncedClubs = await loadSyncedGoalClubNames();
+  const missingTeams = allTeams.filter(
+    (t) => !syncedClubs.has(t.teamName.toLowerCase().trim())
+  );
 
-  const batch = allTeams.slice(goalSquadCursor, goalSquadCursor + GOAL_MAX_TEAMS_PER_DAY);
-  console.log(`\n🌍👥 [${todayStr}] GOAL API parçalı kadro taraması başlıyor (${goalSquadCursor + 1}-${goalSquadCursor + batch.length} / ${allTeams.length} takım)...`);
+  const targetTeams = missingTeams.length > 0 ? missingTeams : allTeams;
+  const batch = targetTeams.slice(0, GOAL_MAX_TEAMS_PER_DAY);
+
+  console.log(`\n🌍👥 [${todayStr}] GOAL API kadro taraması başlıyor (Eksik: ${missingTeams.length}/${allTeams.length} | Bugün taranacak: ${batch.length} takım, Tier 1 öncelikli)...`);
 
   const goalPlayersMap = new Map();
   let scannedTeams = 0;
@@ -640,7 +671,6 @@ async function syncGoalSquadsOnceDaily() {
     }
 
     scannedTeams++;
-    goalSquadCursor++;
     await sleep(6500);
   }
 
@@ -650,7 +680,7 @@ async function syncGoalSquadsOnceDaily() {
     await upsertPlayers(allGoalPlayers.slice(i, i + chunkSize));
   }
 
-  console.log(`✅ [GOAL API] Bugün ${scannedTeams} takım tarandı, ${allGoalPlayers.length} oyuncu kaydedildi. Sonraki başlangıç indeksi: ${goalSquadCursor}/${allTeams.length}`);
+  console.log(`✅ [GOAL API] Bugün ${scannedTeams} takım tarandı, ${allGoalPlayers.length} oyuncu kaydedildi.`);
   lastGoalSquadSyncDate = todayStr;
 }
 
