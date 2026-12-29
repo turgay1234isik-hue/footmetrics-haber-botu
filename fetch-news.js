@@ -169,20 +169,38 @@ async function discoverGeminiModels() {
   return discoveredModels;
 }
 
-async function rewriteWithGemini(title, rawText) {
-  if (!GEMINI_API_KEY) return rawText;
+async function rewriteAndExtractWithGemini(title, rawText) {
+  if (!GEMINI_API_KEY) return { notSports: false, body: rawText, rumor: null };
   const models = await discoverGeminiModels();
-  if (models.length === 0) return rawText;
+  if (models.length === 0) return { notSports: false, body: rawText, rumor: null };
 
-  const prompt = `Sen tarafsız bir spor editörüsün. Aşağıdaki metni kontrol et ve spor haberi ise yeniden yaz.
+  const prompt = `Sen tarafsız bir spor editörüsün. Aşağıdaki metni kontrol et ve SADECE geçerli JSON formatında yanıt ver.
 
-KESİN KURALLAR:
-0. Eğer bu metin bir spor haberi değilse (siyaset, ekonomi, magazin, adliye, hava durumu vb.) başka hiçbir şey yazmadan sadece NOT_SPORTS döndür.
-1. Hiçbir yorum, tahmin, analiz veya haberde olmayan ek bilgi ekleme.
-2. Tüm isimleri, kulüpleri, skorları, sayıları ve tarihleri %100 doğru koru.
-3. Haber içinde geçen muhabir, gazeteci, ajans (AA, İHA, DHA vb.) ve yayınlayan site/kanal adlarını ("A Spor'un haberine göre" vb.) tamamen çıkar.
-4. Haber metnindeki zaman kipini olgulara uygun tut; maç bitmiş veya ertelenmişse "devam ediyor" gibi anlık ifadeleri haber diline çevir.
-5. Cümle sonlarından sonra boşluk bırak; giriş, gelişme ve sonuç düzeninde 3-4 paragraf yaz. Markdown başlığı (#) ekleme.
+KURALLAR:
+1. Eğer metin spor haberi değilse (siyaset, ekonomi, magazin, adliye, hava durumu vb.): {"notSports": true} döndür.
+2. Eğer spor haberiyse "body" alanında haberi yeniden yaz:
+   - Hiçbir yorum/ek bilgi ekleme, tüm isimleri/kulüpleri/skorları koru.
+   - Muhabir, gazeteci, ajans (AA, İHA, DHA) ve site/kanal adlarını ("A Spor'un haberine göre" vb.) tamamen çıkar.
+   - 3-4 paragraf yaz, markdown başlığı (#) ekleme.
+3. "rumor" alanı için:
+   - Bu haberde HENÜZ BİTMEMİŞ, GÜNCEL bir futbolcu transfer söylentisi, görüşmesi veya teklifi var mı?
+   - Eğer transfer RESMEN BİTTİYSE (KAP, imza attı, kadrosuna kattı) veya eski bir transferden bahsediliyorsa "rumor": null yap.
+   - Eğer net bir hedef kulüp yoksa (sadece "Avrupa", "Süper Lig" yazıyorsa) "rumor": null yap.
+   - Eğer net bir oyuncu ve hedef kulüp varsa şu formatta doldur:
+     {
+       "playerName": "Tam Ad Soyad (ör. Victor Osimhen)",
+       "fromTeam": "Mevcut Kulüp (Ülke adı yazma, bilmiyorsan 'Mevcut kulüp')",
+       "toTeam": "Hedef Kulüp (ör. Galatasaray)",
+       "probability": 40-85 arası tam sayı,
+       "status": "Kısa durum (ör. Teklif masada / Görüşmeler sürüyor / İlk temas)"
+     }
+
+İstenen JSON Formatı:
+{
+  "notSports": false,
+  "body": "...",
+  "rumor": null
+}
 
 Başlık: ${title}
 Haber Metni:
@@ -196,7 +214,10 @@ ${rawText}`;
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.2 }
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: 'application/json'
+          }
         })
       });
 
@@ -207,33 +228,27 @@ ${rawText}`;
       }
 
       const data = await res.json();
-      const candidate = data?.candidates?.[0];
-      const finishReason = candidate?.finishReason;
-      const rewritten = candidate?.content?.parts?.[0]?.text?.trim();
-      if (!rewritten) continue;
+      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (!text) continue;
 
-      if (/^NOT_SPORTS$/i.test(rewritten)) {
-        return 'NOT_SPORTS';
-      }
+      const parsed = JSON.parse(text);
+      if (parsed.notSports) return { notSports: true, body: '', rumor: null };
 
-      // Yanıt yarıda kesildiyse (MAX_TOKENS vb.) kabul etme, bir sonraki modeli dene
-      if (finishReason && finishReason !== 'STOP') {
-        console.warn(`Gemini yanıtı yarım kaldı (${modelCfg.model}): ${finishReason}`);
-        continue;
-      }
-
-      // Cümle sonu işaretiyle bitmiyorsa (ör. "sarı-kırmız") kesik say
-      if (rewritten.length > 200 && /[.!?…"”’)]$/.test(rewritten)) {
+      if (parsed.body && parsed.body.length > 200) {
         discoveredModels = [
           modelCfg,
           ...models.filter(x => x.model !== modelCfg.model || x.version !== modelCfg.version)
         ];
-        return cleanArticleText(rewritten);
+        return {
+          notSports: false,
+          body: cleanArticleText(parsed.body),
+          rumor: parsed.rumor && parsed.rumor.playerName && parsed.rumor.toTeam ? parsed.rumor : null
+        };
       }
     } catch (_) {}
   }
 
-  return rawText;
+  return { notSports: false, body: rawText, rumor: null };
 }
 
 async function fetchArticleDetails(url) {
@@ -261,7 +276,6 @@ async function fetchArticleDetails(url) {
 
     let fullText = extractJsonLdBody(html);
 
-    // JSON-LD kesik özet verse bile <p> etiketlerini kontrol edip en uzun olanı al
     const articleMatch =
       html.match(/<div[^>]+itemprop=["']articleBody["'][^>]*>([\s\S]*?)<\/div>/i) ||
       html.match(/<article[^>]*>([\s\S]*?)<\/article>/i) ||
@@ -336,15 +350,35 @@ async function run() {
         continue;
       }
 
-      const cleanBody = await rewriteWithGemini(title, fullText);
-      if (cleanBody === 'NOT_SPORTS') {
+      const aiResult = await rewriteAndExtractWithGemini(title, fullText);
+      if (aiResult.notSports) {
         skippedNonSports++;
         console.log(`Atlandı (spor dışı - Gemini):`, title);
         continue;
       }
 
-      const tag = detectTag(source.tag, title, cleanBody);
+      const cleanBody = aiResult.body;
       const date = new Date(item.pubDate || Date.now()).toLocaleDateString('tr-TR');
+
+      // Gemini gerçek ve güncel bir transfer söylentisi bulduysa Transfer Radarı tablosuna kaydet
+      if (aiResult.rumor) {
+        const { error: rumorErr } = await supabase.from('transfer_rumors').upsert(
+          {
+            player_name: aiResult.rumor.playerName,
+            from_team: aiResult.rumor.fromTeam || 'Mevcut kulüp',
+            to_team: aiResult.rumor.toTeam,
+            probability: Math.min(90, Math.max(20, Number(aiResult.rumor.probability) || 50)),
+            status: aiResult.rumor.status || 'Transfer konuşuluyor',
+            news_date: date,
+            updated_at: new Date().toISOString()
+          },
+          { onConflict: 'player_name' }
+        );
+        if (rumorErr) console.error('Radar kayıt hatası:', rumorErr.message);
+        else console.log(`Radar güncellendi: ${aiResult.rumor.playerName} -> ${aiResult.rumor.toTeam}`);
+      }
+
+      const tag = detectTag(source.tag, title, cleanBody);
 
       const fullPayload = {
         tag,
