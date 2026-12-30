@@ -113,7 +113,7 @@ const GOAL_LEAGUES = [
   { id: 'cmr77dwar00horx06biku04et', name: 'Romanya Liga 1', tier: 4 }
 ];
 
-const GOAL_DAILY_LIMIT = 900;
+const GOAL_DAILY_LIMIT = 700;
 const GOAL_MAX_TEAMS_PER_DAY = 300;
 const GOAL_TIER1_INTERVAL_MS = 15 * 60 * 1000;
 const GOAL_TIER4_INTERVAL_MS = 2 * 60 * 60 * 1000;
