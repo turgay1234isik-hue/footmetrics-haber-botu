@@ -1,8 +1,9 @@
 // sync-football.js
 // Node 22/24 yerleşik fetch kullanır, ekstra paket gerektirmez.
 // Render.com + UptimeRobot uyumlu 7/24 Akıllı Dinamik Güncelleme
-// Football-Data (12 Büyük Lig) + GOAL API (31 Lig/Turnuva + Öncelikli & Eksik-Odaklı Kadro Senkronizasyonu)
-// PROJECT_RULES.md (Faz 1: 0 TL Bütçe) uyumlu
+// Football-Data (12 Büyük Lig - Dinamik 9 istek/dk kurgusu korunur)
+// + GOAL API (31 Lig/Turnuva - Tier bazlı puan durumu)
+// + Otomatik (Ocak-Şubat, Haziran-Eylül) & Manuel (ENABLE_SQUAD_SYNC=true) Kadro Senkronizasyonu
 
 const http = require('http');
 const crypto = require('crypto');
@@ -12,6 +13,17 @@ const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY;
 const FOOTBALL_DATA_KEY = process.env.FOOTBALL_DATA_KEY;
 const GOAL_API_KEY = process.env.GOAL_API_KEY;
 const PORT = process.env.PORT || 3000;
+
+// Manuel anahtar (Render panelinden "true" yaparsanız tarih fark etmeksizin çalışır)
+const MANUAL_SQUAD_SYNC = process.env.ENABLE_SQUAD_SYNC === 'true';
+
+// Otomatik transfer dönemi takvimi (Ocak, Şubat, Haziran, Temmuz, Ağustos, Eylül)
+const TRANSFER_WINDOW_MONTHS = new Set([1, 2, 6, 7, 8, 9]);
+
+function shouldSyncSquadsToday() {
+  const currentMonth = new Date().getMonth() + 1;
+  return MANUAL_SQUAD_SYNC || TRANSFER_WINDOW_MONTHS.has(currentMonth);
+}
 
 // Render health-check sunucusu
 http.createServer((req, res) => {
@@ -25,7 +37,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sha1 = (obj) => crypto.createHash('sha1').update(JSON.stringify(obj)).digest('hex');
 
 // ========================
-// 1. FOOTBALL-DATA LİGLERİ
+// 1. FOOTBALL-DATA LİGLERİ (KORUNAN KURGU)
 // ========================
 const LEAGUES = [
   { code: 'PL', name: 'Premier League' },
@@ -60,7 +72,7 @@ let remainingMinuteQuota = 10;
 const hashCache = new Map();
 
 // ========================
-// 2. GOAL API LİGLERİ (Net ID'ler - 31 Lig)
+// 2. GOAL API LİGLERİ (31 Lig - Tier Bazlı Akıllı Dağıtım)
 // ========================
 const GOAL_LEAGUES = [
   // Tier 1 (Öncelikli - 15 dk'da bir)
@@ -113,7 +125,7 @@ let goalBlockedUntil = 0;
 let lastGoalTier1Sync = 0;
 let lastGoalTier4Sync = 0;
 let lastGoalSquadSyncDate = null;
-const goalTeamCache = new Map(); // leagueId -> Map(teamId -> teamName)
+const goalTeamCache = new Map();
 
 function canUseGoalApi() {
   if (!GOAL_API_KEY) return false;
@@ -261,7 +273,6 @@ async function loadFixturesFromSupabase() {
   }
 }
 
-// Supabase'de zaten GOAL API oyuncusu bulunan kulüp adlarını çeker (0 dış API isteği)
 async function loadSyncedGoalClubNames() {
   const clubSet = new Set();
   try {
@@ -564,9 +575,9 @@ function getActiveLeagueCodes() {
 
 async function syncAllSquadsOnceDaily() {
   const todayStr = new Date().toISOString().slice(0, 10);
-  if (lastSquadSyncDate === todayStr) return;
+  if (!shouldSyncSquadsToday() || lastSquadSyncDate === todayStr) return;
 
-  console.log(`\n👥 [${todayStr}] Günlük kadro/oyuncu senkronizasyonu başlıyor...`);
+  console.log(`\n👥 [${todayStr}] (Transfer Modu) Günlük kadro/oyuncu senkronizasyonu başlıyor...`);
   const playerMap = new Map();
 
   for (const l of LEAGUES) {
@@ -608,9 +619,8 @@ async function syncAllSquadsOnceDaily() {
 
 async function syncGoalSquadsOnceDaily() {
   const todayStr = new Date().toISOString().slice(0, 10);
-  if (lastGoalSquadSyncDate === todayStr || !canUseGoalApi()) return;
+  if (!shouldSyncSquadsToday() || lastGoalSquadSyncDate === todayStr || !canUseGoalApi()) return;
 
-  // Tier 1 ligler önce gelecek şekilde sırala
   const sortedLeagues = [...GOAL_LEAGUES].sort((a, b) => a.tier - b.tier);
 
   const allTeams = [];
@@ -627,7 +637,6 @@ async function syncGoalSquadsOnceDaily() {
 
   if (!allTeams.length) return;
 
-  // Supabase'de zaten kadrosu olan GOAL takımlarını atla (restart sonrası kaldığı yerden devam eder)
   const syncedClubs = await loadSyncedGoalClubNames();
   const missingTeams = allTeams.filter(
     (t) => !syncedClubs.has(t.teamName.toLowerCase().trim())
@@ -636,7 +645,7 @@ async function syncGoalSquadsOnceDaily() {
   const targetTeams = missingTeams.length > 0 ? missingTeams : allTeams;
   const batch = targetTeams.slice(0, GOAL_MAX_TEAMS_PER_DAY);
 
-  console.log(`\n🌍👥 [${todayStr}] GOAL API kadro taraması başlıyor (Eksik: ${missingTeams.length}/${allTeams.length} | Bugün taranacak: ${batch.length} takım, Tier 1 öncelikli)...`);
+  console.log(`\n🌍👥 [${todayStr}] (Transfer Modu) GOAL API kadro taraması başlıyor (Eksik: ${missingTeams.length}/${allTeams.length} | Bugün taranacak: ${batch.length} takım)...`);
 
   const goalPlayersMap = new Map();
   let scannedTeams = 0;
@@ -700,7 +709,7 @@ async function syncAllStandingsOnceDaily() {
 }
 
 async function startAdaptiveSync() {
-  console.log('🚀 FootMetrics Akıllı Senkronizasyon (Football-Data + GOAL API) başlatıldı...');
+  console.log(`🚀 FootMetrics Akıllı Senkronizasyon başlatıldı... (Manuel Kadro Sync: ${MANUAL_SQUAD_SYNC ? 'AÇIK' : 'KAPALI'} | Bu Ay Kadro Sync: ${shouldSyncSquadsToday() ? 'AKTİF' : 'UYKUDA'})`);
   await loadFixturesFromSupabase();
 
   while (true) {
@@ -731,10 +740,10 @@ async function startAdaptiveSync() {
     if (lastFullStandingsDate !== todayStr) {
       await syncAllStandingsOnceDaily();
     }
-    if (lastSquadSyncDate !== todayStr) {
+    if (shouldSyncSquadsToday() && lastSquadSyncDate !== todayStr) {
       await syncAllSquadsOnceDaily();
     }
-    if (lastGoalSquadSyncDate !== todayStr && goalTeamCache.size > 0) {
+    if (shouldSyncSquadsToday() && lastGoalSquadSyncDate !== todayStr && goalTeamCache.size > 0) {
       await syncGoalSquadsOnceDaily();
     }
 
