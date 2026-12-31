@@ -1,8 +1,8 @@
 // sync-football.js
 // Node 22/24 yerleşik fetch kullanır, ekstra paket gerektirmez.
 // Render.com + UptimeRobot uyumlu 7/24 Akıllı Dinamik Güncelleme
-// Football-Data (12 Büyük Lig - Dinamik 9 istek/dk kurgusu korunur)
-// + GOAL API (31 Lig/Turnuva - Tier bazlı puan durumu)
+// Football-Data (12 Büyük Lig - Dinamik 9 istek/dk kurgusu AYNEN KORUNUR)
+// + GOAL API (1000 günlük limit, tek havuzlu kota, logo + foto + oyuncu bilgileri)
 // + Otomatik (Ocak-Şubat, Haziran-Eylül) & Manuel (ENABLE_SQUAD_SYNC=true) Kadro Senkronizasyonu
 
 const http = require('http');
@@ -35,9 +35,10 @@ http.createServer((req, res) => {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sha1 = (obj) => crypto.createHash('sha1').update(JSON.stringify(obj)).digest('hex');
+const norm = (s) => String(s || '').toLowerCase().trim();
 
 // ========================
-// 1. FOOTBALL-DATA LİGLERİ (KORUNAN KURGU)
+// 1. FOOTBALL-DATA LİGLERİ (KORUNAN KURGU - DOKUNULMADI)
 // ========================
 const LEAGUES = [
   { code: 'PL', name: 'Premier League' },
@@ -72,16 +73,16 @@ let remainingMinuteQuota = 10;
 const hashCache = new Map();
 
 // ========================
-// 2. GOAL API LİGLERİ (31 Lig - Tier Bazlı Akıllı Dağıtım)
+// 2. GOAL API LİGLERİ (31 Lig - 1000 Günlük Tek Havuzlu Limit)
 // ========================
 const GOAL_LEAGUES = [
-  // Tier 1 (Öncelikli - 15 dk'da bir)
+  // Tier 1 (Öncelikli)
   { id: 'cmr77dw0q00eprx06rqew3m48', name: 'Trendyol Süper Lig', tier: 1 },
   { id: 'cmr77dw3900f6rx06tuqwft2d', name: 'UEFA Avrupa Ligi', tier: 1 },
   { id: 'cmr77dw3900f9rx06laad8onf', name: 'UEFA Konferans Ligi', tier: 1 },
   { id: 'cmr77dw4800fgrx06rwmig2h8', name: 'UEFA Uluslar Ligi', tier: 1 },
 
-  // Tier 4 (Alt Ligler & Dünya Ligleri - 2 saatte bir)
+  // Tier 4 (Alt Ligler & Dünya Ligleri)
   { id: 'cmr77dw0q00eqrx06ekzy1wgb', name: 'Trendyol 1. Lig', tier: 4 },
   { id: 'cmr77dw0q00errx0657hn088m', name: 'TFF 2. Lig', tier: 4 },
   { id: 'cmr77dvnt006orx06io7l06lv', name: 'La Liga 2', tier: 4 },
@@ -95,7 +96,7 @@ const GOAL_LEAGUES = [
   { id: 'cmr77dvhh002wrx06ezrq4v7y', name: 'CONCACAF Uluslar Ligi', tier: 4 },
   { id: 'cmr77dwv800nyrx06rv1cpvue', name: 'FIFA Kulüpler Dünya Kupası', tier: 4 },
 
-  // Eklenen 15 Avrupa Üst Ligi (Tier 4 - 2 saatte bir)
+  // Eklenen 15 Avrupa Üst Ligi
   { id: 'cmr77dw9g00gvrx06jlglb47m', name: 'Belçika Pro League', tier: 4 },
   { id: 'cmr77dwe100j5rx064jkxo63c', name: 'İskoçya Premiership', tier: 4 },
   { id: 'cmr77dvjm005brx062i1cpb4k', name: 'Avusturya Bundesliga', tier: 4 },
@@ -113,21 +114,37 @@ const GOAL_LEAGUES = [
   { id: 'cmr77dwar00horx06biku04et', name: 'Romanya Liga 1', tier: 4 }
 ];
 
-const GOAL_DAILY_LIMIT = 700;
-const GOAL_MAX_TEAMS_PER_DAY = 300;
-const GOAL_TIER1_INTERVAL_MS = 15 * 60 * 1000;
-const GOAL_TIER4_INTERVAL_MS = 2 * 60 * 60 * 1000;
+const GOAL_DAILY_LIMIT = 1000;
+const INITIAL_GOAL_DATE = '2026-12-31';
+const INITIAL_GOAL_USED_TODAY = 554; // Bugün harcanan kota (kalan: 446)
 
-let goalQuotaDate = new Date().toISOString().slice(0, 10);
-let goalRequestsToday = 0;
+const GOAL_TIER1_INTERVAL_MS = 5 * 60 * 1000; // Maç varken 5 dk
+const GOAL_TIER4_INTERVAL_MS = 2 * 60 * 60 * 1000; // Günlük/aktif kontrol
+
+const nowDateStr = new Date().toISOString().slice(0, 10);
+let goalQuotaDate = nowDateStr;
+let goalRequestsToday = nowDateStr === INITIAL_GOAL_DATE ? INITIAL_GOAL_USED_TODAY : 0;
 let goalConsecutive429 = 0;
 let goalBlockedUntil = 0;
 let lastGoalTier1Sync = 0;
 let lastGoalTier4Sync = 0;
-let lastGoalSquadSyncDate = null;
-const goalTeamCache = new Map();
+let lastGoalStandingsDate = null;
+let lastGoalAssetDate = null;
 
-function canUseGoalApi() {
+const goalTeamCache = new Map();       // leagueId -> Map(teamId -> { name, logo_url })
+const scannedGoalTeamIds = new Set();  // Kısır döngü kilidi (bir kez tarananı tekrar tarama)
+
+function normalizePosition(rawPos) {
+  const p = String(rawPos || '').toLocaleUpperCase('tr').trim();
+  if (!p || p === 'BILINMIYOR' || p === 'UNKNOWN') return null;
+  if (p.includes('GOAL') || p.includes('KALEC') || p === 'GK') return 'Kaleci';
+  if (p.includes('DEF') || p.includes('BACK') || p.includes('BEK') || p.includes('STOPER') || p === 'DF') return 'Defans';
+  if (p.includes('MID') || p.includes('ORTA') || p === 'MF') return 'Orta Saha';
+  if (p.includes('FORW') || p.includes('ATT') || p.includes('STRIK') || p.includes('WING') || p.includes('FORVET') || p === 'FW') return 'Forvet';
+  return rawPos;
+}
+
+function canUseGoalApi(reserveForStandings = 0) {
   if (!GOAL_API_KEY) return false;
   const now = Date.now();
   if (now < goalBlockedUntil) return false;
@@ -138,12 +155,13 @@ function canUseGoalApi() {
     goalRequestsToday = 0;
     goalConsecutive429 = 0;
     goalBlockedUntil = 0;
+    scannedGoalTeamIds.clear();
   }
-  return goalRequestsToday < GOAL_DAILY_LIMIT;
+  return goalRequestsToday < (GOAL_DAILY_LIMIT - reserveForStandings);
 }
 
-async function fetchGoalAPI(endpoint) {
-  if (!canUseGoalApi()) return null;
+async function fetchGoalAPI(endpoint, reserveForStandings = 0) {
+  if (!canUseGoalApi(reserveForStandings)) return null;
   goalRequestsToday++;
 
   try {
@@ -273,11 +291,11 @@ async function loadFixturesFromSupabase() {
   }
 }
 
-async function loadSyncedGoalClubNames() {
-  const clubSet = new Set();
+async function loadExistingTeamLogos() {
+  const logoSet = new Set();
   try {
     const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/players?api_player_id=like.goal_*&select=club_name&limit=20000`,
+      `${SUPABASE_URL}/rest/v1/teams?logo_url=not.is.null&select=api_team_id,name&limit=5000`,
       {
         headers: {
           'apikey': SUPABASE_SERVICE_KEY,
@@ -286,17 +304,73 @@ async function loadSyncedGoalClubNames() {
         signal: AbortSignal.timeout(15000)
       }
     );
-    if (!res.ok) return clubSet;
+    if (!res.ok) return logoSet;
     const data = await res.json();
     if (Array.isArray(data)) {
-      for (const row of data) {
-        if (row.club_name) clubSet.add(row.club_name.toLowerCase().trim());
+      for (const r of data) {
+        if (r.api_team_id) logoSet.add(String(r.api_team_id));
+        if (r.name) logoSet.add(norm(r.name));
       }
     }
   } catch (err) {
-    console.error('Supabase synced goal clubs okuma hatası:', err.message);
+    console.error('Supabase teams logo okuma hatası:', err.message);
   }
-  return clubSet;
+  return logoSet;
+}
+
+async function upsertTeams(rows) {
+  if (!rows.length) return;
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/teams?on_conflict=api_team_id`, {
+      method: 'POST',
+      headers: {
+        'apikey': SUPABASE_SERVICE_KEY,
+        'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
+        'Content-Type': 'application/json',
+        'Prefer': 'resolution=merge-duplicates'
+      },
+      body: JSON.stringify(rows),
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!res.ok) {
+      console.error('teams yazma hatası:', res.status, await res.text());
+    } else {
+      console.log(`🛡️ ${rows.length} takım logosu teams tablosuna kaydedildi.`);
+    }
+  } catch (err) {
+    console.error('teams bağlantı hatası:', err.message);
+  }
+}
+
+async function loadExistingPlayersMap() {
+  const byGoalId = new Map();
+  const byClubAndName = new Map();
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/players?select=api_player_id,name,club_name,photo_url,position,birth_date,nationality&limit=30000`,
+      {
+        headers: {
+          'apikey': SUPABASE_SERVICE_KEY,
+          'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`
+        },
+        signal: AbortSignal.timeout(20000)
+      }
+    );
+    if (!res.ok) return { byGoalId, byClubAndName };
+    const rows = await res.json();
+    if (Array.isArray(rows)) {
+      for (const r of rows) {
+        const idStr = String(r.api_player_id);
+        if (idStr.startsWith('goal_')) byGoalId.set(idStr, r);
+        if (r.club_name && r.name) {
+          byClubAndName.set(`${norm(r.club_name)}::${norm(r.name)}`, r);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Supabase mevcut oyuncu okuma hatası:', err.message);
+  }
+  return { byGoalId, byClubAndName };
 }
 
 async function upsertStandings(rows) {
@@ -447,7 +521,7 @@ async function syncLeagueStandings(code, liveMatches = []) {
   hashCache.set(code, newHash);
 }
 
-async function syncGoalLeagueStandings(leagueObj) {
+async function syncGoalLeagueStandings(leagueObj, existingLogos) {
   const json = await fetchGoalAPI(`/standings/${leagueObj.id}`);
   if (!json || !json.data) return;
 
@@ -469,6 +543,7 @@ async function syncGoalLeagueStandings(leagueObj) {
   const targetList = currentOnly.length > 0 ? currentOnly : rawList;
 
   const rows = [];
+  const newLogos = [];
   const teamMap = goalTeamCache.get(leagueObj.id) || new Map();
 
   for (const item of targetList) {
@@ -476,9 +551,22 @@ async function syncGoalLeagueStandings(leagueObj) {
     for (const t of listToLoop) {
       const tId = t.team?.id || t.teamId;
       const tName = t.team?.name || t.teamName || t.name;
+      const tLogo = t.team?.logo || t.team?.image || t.team?.badge || t.teamLogo || t.logo || null;
+
       if (tId && tName) {
-        teamMap.set(String(tId), tName);
+        teamMap.set(String(tId), { name: tName, logo_url: tLogo });
+        if (tLogo && existingLogos && !existingLogos.has(String(tId)) && !existingLogos.has(norm(tName))) {
+          newLogos.push({
+            api_team_id: String(tId),
+            name: tName,
+            logo_url: tLogo,
+            updated_at: new Date().toISOString()
+          });
+          existingLogos.add(String(tId));
+          existingLogos.add(norm(tName));
+        }
       }
+
       const entry = mapGoalStandingRow(
         leagueObj.name,
         t,
@@ -489,6 +577,9 @@ async function syncGoalLeagueStandings(leagueObj) {
   }
 
   goalTeamCache.set(leagueObj.id, teamMap);
+  if (newLogos.length > 0) {
+    await upsertTeams(newLogos);
+  }
   if (!rows.length) return;
 
   const hashKey = `goal:${leagueObj.id}`;
@@ -528,12 +619,12 @@ function mapGoalStandingRow(leagueName, r, groupName) {
   };
 }
 
-async function syncGoalApiByTier(tier) {
+async function syncGoalApiByTier(tier, existingLogos) {
   if (!canUseGoalApi()) return;
   const targets = GOAL_LEAGUES.filter((l) => l.tier === tier);
   for (const l of targets) {
     if (!canUseGoalApi()) break;
-    await syncGoalLeagueStandings(l);
+    await syncGoalLeagueStandings(l, existingLogos);
     await sleep(6500);
   }
 }
@@ -617,46 +708,47 @@ async function syncAllSquadsOnceDaily() {
   lastSquadSyncDate = todayStr;
 }
 
-async function syncGoalSquadsOnceDaily() {
+// Goal API'den kalan kota ile EKSİK LOGO + FOTO + TARİH + MEVKİ + UYRUK + TAKIM tamamla
+async function syncGoalAssetsAndPlayersWithRemainingQuota() {
   const todayStr = new Date().toISOString().slice(0, 10);
-  if (!shouldSyncSquadsToday() || lastGoalSquadSyncDate === todayStr || !canUseGoalApi()) return;
+  if (lastGoalAssetDate === todayStr || !canUseGoalApi()) return;
+
+  // Eğer maç günü varsa puan durumuna 50 istek rezerv bırak, yoksa neredeyse tüm 1000 kotayı kullan
+  const reserve = getActiveLeagueCodes().length > 0 ? 50 : 10;
+  if (!canUseGoalApi(reserve)) return;
 
   const sortedLeagues = [...GOAL_LEAGUES].sort((a, b) => a.tier - b.tier);
-
   const allTeams = [];
   const seenTeamIds = new Set();
+
   for (const league of sortedLeagues) {
     const teamMap = goalTeamCache.get(league.id);
     if (!teamMap) continue;
-    for (const [teamId, teamName] of teamMap.entries()) {
-      if (seenTeamIds.has(teamId)) continue;
+    for (const [teamId, info] of teamMap.entries()) {
+      if (seenTeamIds.has(teamId) || scannedGoalTeamIds.has(teamId)) continue;
       seenTeamIds.add(teamId);
-      allTeams.push({ teamId, teamName, leagueName: league.name, tier: league.tier });
+      allTeams.push({ teamId, teamName: info.name, leagueName: league.name, tier: league.tier });
     }
   }
 
   if (!allTeams.length) return;
 
-  const syncedClubs = await loadSyncedGoalClubNames();
-  const missingTeams = allTeams.filter(
-    (t) => !syncedClubs.has(t.teamName.toLowerCase().trim())
-  );
+  const { byGoalId, byClubAndName } = await loadExistingPlayersMap();
+  console.log(`\n🌍📸 [${todayStr}] [GOAL API] Kalan kota (${GOAL_DAILY_LIMIT - goalRequestsToday}/${GOAL_DAILY_LIMIT}) ile ${allTeams.length} taranmamış kulüpte foto+bilgi tamamlanıyor...`);
 
-  const targetTeams = missingTeams.length > 0 ? missingTeams : allTeams;
-  const batch = targetTeams.slice(0, GOAL_MAX_TEAMS_PER_DAY);
-
-  console.log(`\n🌍👥 [${todayStr}] (Transfer Modu) GOAL API kadro taraması başlıyor (Eksik: ${missingTeams.length}/${allTeams.length} | Bugün taranacak: ${batch.length} takım)...`);
-
-  const goalPlayersMap = new Map();
+  const playersToUpsert = [];
   let scannedTeams = 0;
 
-  for (const { teamId, teamName, leagueName } of batch) {
-    if (!canUseGoalApi()) {
-      console.warn('🛑 [GOAL API] Günlük kota/limit sınırına ulaşıldı, kadro taraması durduruldu.');
+  for (const { teamId, teamName, leagueName } of allTeams) {
+    if (!canUseGoalApi(reserve)) {
+      console.warn(`🛑 [GOAL API] Günlük kota sınırına yaklaşıldı (${goalRequestsToday}/${GOAL_DAILY_LIMIT}), durduruldu.`);
       break;
     }
 
-    const json = await fetchGoalAPI(`/teams/${encodeURIComponent(teamId)}/players`);
+    const json = await fetchGoalAPI(`/teams/${encodeURIComponent(teamId)}/players`, reserve);
+    scannedGoalTeamIds.add(teamId); // Kısır döngü kilidi: bir kez tarandıysa tekrar tarama
+    scannedTeams++;
+
     const list = Array.isArray(json?.data)
       ? json.data
       : Array.isArray(json)
@@ -664,33 +756,40 @@ async function syncGoalSquadsOnceDaily() {
         : [];
 
     for (const p of list) {
-      if (!p?.id || !p?.name) continue;
+      if (!p?.id || !(p?.name || p?.fullName)) continue;
       const apiId = `goal_${p.id}`;
-      goalPlayersMap.set(apiId, {
-        api_player_id: apiId,
-        name: p.name,
-        club_api_id: null,
-        club_name: teamName,
+      const pName = String(p.name || p.fullName).trim();
+      const existing = byGoalId.get(apiId) || byClubAndName.get(`${norm(teamName)}::${norm(pName)}`);
+
+      const incomingPos = normalizePosition(p.position || p.role);
+      const incomingBirth = p.dateOfBirth || p.birthDate || null;
+      const incomingNat = p.nationality || p.country || null;
+      const incomingPhoto = p.photo || p.image || p.photoUrl || p.avatar || null;
+
+      // Dolu alanları EZME, sadece boş veya 'Bilinmiyor' olanları doldur
+      playersToUpsert.push({
+        api_player_id: existing ? existing.api_player_id : apiId,
+        name: existing ? existing.name : pName,
+        club_name: existing?.club_name || teamName,
         league_code: leagueName,
-        position: p.position || 'Bilinmiyor',
-        birth_date: p.dateOfBirth || p.birthDate || null,
-        nationality: p.nationality || p.country || null,
+        position: (existing?.position && existing.position !== 'Bilinmiyor') ? existing.position : (incomingPos || 'Bilinmiyor'),
+        birth_date: existing?.birth_date || incomingBirth,
+        nationality: existing?.nationality || incomingNat,
+        photo_url: existing?.photo_url || incomingPhoto,
         updated_at: new Date().toISOString()
       });
     }
 
-    scannedTeams++;
     await sleep(6500);
   }
 
-  const allGoalPlayers = Array.from(goalPlayersMap.values());
   const chunkSize = 500;
-  for (let i = 0; i < allGoalPlayers.length; i += chunkSize) {
-    await upsertPlayers(allGoalPlayers.slice(i, i + chunkSize));
+  for (let i = 0; i < playersToUpsert.length; i += chunkSize) {
+    await upsertPlayers(playersToUpsert.slice(i, i + chunkSize));
   }
 
-  console.log(`✅ [GOAL API] Bugün ${scannedTeams} takım tarandı, ${allGoalPlayers.length} oyuncu kaydedildi.`);
-  lastGoalSquadSyncDate = todayStr;
+  console.log(`✅ [GOAL API] ${scannedTeams} kulüp tarandı, ${playersToUpsert.length} oyuncunun foto+bilgileri işlendi. (Günlük istek: ${goalRequestsToday}/${GOAL_DAILY_LIMIT})`);
+  lastGoalAssetDate = todayStr;
 }
 
 async function syncAllStandingsOnceDaily() {
@@ -709,23 +808,42 @@ async function syncAllStandingsOnceDaily() {
 }
 
 async function startAdaptiveSync() {
-  console.log(`🚀 FootMetrics Akıllı Senkronizasyon başlatıldı... (Manuel Kadro Sync: ${MANUAL_SQUAD_SYNC ? 'AÇIK' : 'KAPALI'} | Bu Ay Kadro Sync: ${shouldSyncSquadsToday() ? 'AKTİF' : 'UYKUDA'})`);
+  console.log(`🚀 FootMetrics Akıllı Senkronizasyon başlatıldı... (Goal API Günlük Limit: ${GOAL_DAILY_LIMIT} | Bugün Başlangıç: ${goalRequestsToday} | Manuel Kadro Sync: ${MANUAL_SQUAD_SYNC ? 'AÇIK' : 'KAPALI'})`);
   await loadFixturesFromSupabase();
+  const existingLogos = await loadExistingTeamLogos();
+  console.log(`🛡️ Supabase'de logosu hazır takım/anahtar sayısı: ${existingLogos.size}`);
 
   while (true) {
     const now = Date.now();
     const todayStr = new Date().toISOString().slice(0, 10);
 
-    if (now - lastGoalTier1Sync >= GOAL_TIER1_INTERVAL_MS) {
-      await syncGoalApiByTier(1);
+    // 1) Goal API — Günde 1 kez tüm liglerden takım listesi + eksik logoları + puan durumunu al
+    if (lastGoalStandingsDate !== todayStr && canUseGoalApi()) {
+      await syncGoalApiByTier(1, existingLogos);
+      await syncGoalApiByTier(4, existingLogos);
+      lastGoalStandingsDate = todayStr;
       lastGoalTier1Sync = Date.now();
-    }
-
-    if (now - lastGoalTier4Sync >= GOAL_TIER4_INTERVAL_MS) {
-      await syncGoalApiByTier(4);
       lastGoalTier4Sync = Date.now();
+    } else {
+      // Maç olan günlerde Tier 1'i 5 dk'da bir, Tier 4'ü 2 saatte bir yenile
+      if (getActiveLeagueCodes().length > 0 && now - lastGoalTier1Sync >= GOAL_TIER1_INTERVAL_MS && canUseGoalApi()) {
+        await syncGoalApiByTier(1, existingLogos);
+        lastGoalTier1Sync = Date.now();
+      }
+      if (getActiveLeagueCodes().length > 0 && now - lastGoalTier4Sync >= GOAL_TIER4_INTERVAL_MS && canUseGoalApi()) {
+        await syncGoalApiByTier(4, existingLogos);
+        lastGoalTier4Sync = Date.now();
+      }
     }
 
+    // 2) Goal API — Kalan kota ile (transfer modu veya eksik tarama) foto + tarih + mevki + uyruk tamamla
+    if ((lastGoalAssetDate !== todayStr || shouldSyncSquadsToday()) && goalTeamCache.size > 0 && canUseGoalApi()) {
+      await syncGoalAssetsAndPlayersWithRemainingQuota();
+    }
+
+    // ========================
+    // 3) FOOTBALL-DATA DÖNGÜSÜ (AYNEN KORUNDU)
+    // ========================
     if (remainingMinuteQuota <= 1) {
       console.warn('🛑 [KOTA KILIDI] Kalan istek <= 1, 60 sn bekleniyor...');
       await sleep(60000);
@@ -742,9 +860,6 @@ async function startAdaptiveSync() {
     }
     if (shouldSyncSquadsToday() && lastSquadSyncDate !== todayStr) {
       await syncAllSquadsOnceDaily();
-    }
-    if (shouldSyncSquadsToday() && lastGoalSquadSyncDate !== todayStr && goalTeamCache.size > 0) {
-      await syncGoalSquadsOnceDaily();
     }
 
     const activeLeagues = getActiveLeagueCodes();
