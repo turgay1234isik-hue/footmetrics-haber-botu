@@ -1,6 +1,3 @@
-New-Item -ItemType Directory -Force -Path "C:\Users\Turgay\Desktop\footmetrics-web\scripts" | Out-Null
-
-@'
 // scripts/sync-stats.js
 const SUPABASE_URL = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -235,4 +232,3 @@ run().catch((err) => {
   console.error('❌ Beklenmeyen hata:', err);
   process.exit(1);
 });
-'@ | Set-Content -Path "C:\Users\Turgay\Desktop\footmetrics-web\scripts\sync-stats.js" -Encoding UTF8
