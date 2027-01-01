@@ -190,7 +190,7 @@ async function run() {
       item.saves += Number(cols[iSaves] || 0);
     }
 
-    const toUpsert = [];
+    const toUpsertMap = new Map();
     for (const item of agg.values()) {
       const nName = normalizeName(item.name);
       const nClub = normalizeName(item.team);
@@ -201,7 +201,7 @@ async function run() {
 
       if (!apiPlayerId) continue;
 
-      toUpsert.push({
+      toUpsertMap.set(apiPlayerId, {
         api_player_id: apiPlayerId,
         season: '2026-2027',
         league_code: code,
@@ -220,6 +220,7 @@ async function run() {
       });
     }
 
+    const toUpsert = Array.from(toUpsertMap.values());
     await upsertStats(toUpsert);
     totalMatched += toUpsert.length;
     console.log(`✅ ${folder}: ${toUpsert.length} / ${agg.size} oyuncu eşleştirildi ve kaydedildi.`);
