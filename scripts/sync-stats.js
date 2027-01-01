@@ -1,7 +1,7 @@
-// scripts/sync-stats.js
-// Node 22/24 yerleşik fetch kullanır, ekstra paket gerektirmez.
-// Çalıştırma: node scripts/sync-stats.js
+New-Item -ItemType Directory -Force -Path "C:\Users\Turgay\Desktop\footmetrics-web\scripts" | Out-Null
 
+@'
+// scripts/sync-stats.js
 const SUPABASE_URL = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
 
@@ -10,7 +10,6 @@ if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
   process.exit(1);
 }
 
-// Tüm aktif lig klasörlerin (open-matchday/data altındaki birebir klasör adları)
 const LEAGUE_FOLDERS = [
   { folder: 'TUR_1_super-lig', code: 'TR1' },
   { folder: 'ENG_1_premier-league', code: 'PL' },
@@ -25,7 +24,6 @@ const LEAGUE_FOLDERS = [
 
 const BASE_RAW_URL = 'https://raw.githubusercontent.com/oladeeayo/open-matchday/main/data';
 
-// Türkçe ve özel karakterleri temizleyip eşleştirme anahtarı üretir
 function normalizeName(str) {
   return String(str || '')
     .toLowerCase()
@@ -42,7 +40,6 @@ function normalizeName(str) {
     .trim();
 }
 
-// Basit ve güvenli CSV satır ayrıştırıcı (tırnaklı alanları destekler)
 function parseCSVLine(line) {
   const result = [];
   let current = '';
@@ -62,7 +59,6 @@ function parseCSVLine(line) {
   return result;
 }
 
-// Supabase'deki mevcut players tablosunu çekip hızlı arama haritası kurar
 async function fetchExistingPlayers() {
   let all = [];
   let offset = 0;
@@ -157,7 +153,6 @@ async function run() {
     const iRed = idx('red');
     const iSaves = idx('saves');
 
-    // Maç satırlarını oyuncu bazında topla
     const agg = new Map();
 
     for (let r = 1; r < lines.length; r++) {
@@ -240,3 +235,4 @@ run().catch((err) => {
   console.error('❌ Beklenmeyen hata:', err);
   process.exit(1);
 });
+'@ | Set-Content -Path "C:\Users\Turgay\Desktop\footmetrics-web\scripts\sync-stats.js" -Encoding UTF8
