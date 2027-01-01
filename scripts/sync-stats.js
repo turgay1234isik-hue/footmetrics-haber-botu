@@ -19,7 +19,7 @@ const LEAGUE_FOLDERS = [
   { folder: 'BRA_1_serie-a', code: 'BSA' },
 ];
 
-const BASE_RAW_URL = 'https://raw.githubusercontent.com/oladeeayo/open-matchday/main/data';
+const BASE_RAW_URL = 'https://raw.githubusercontent.com/oladeeayo/open-matchday/master/data';
 
 function normalizeName(str) {
   return String(str || '')
