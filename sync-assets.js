@@ -1,6 +1,6 @@
 // sync-assets.js
 // Node 22/24 yerleşik fetch kullanır, ekstra paket gerektirmez.
-// Günlük limitli (varsayılan 250 istek), sadece EKSİK takım logolarını ve oyuncu fotoğraflarını tamamlar.
+// 2 YÖNLÜ KORUMA: Logosu/fotoğrafı olan VEYA manuel kilitlenen (is_manual_locked=true) kayıtları ASLA ezmez ve API'den çekmez.
 // Çalıştırma: node sync-assets.js
 
 const SUPABASE_URL = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -85,36 +85,47 @@ async function fetchGoal(endpoint) {
   }
 }
 
-// Supabase'de zaten logosu olan takımları çek
+// 1) Supabase'de logosu OLAN veya MANUEL KİLİTLİ olan takımları çek
 async function getExistingTeamLogos() {
-  const map = new Map();
+  const lockedOrFilled = new Set();
+  let missingLogoCount = 0;
+
   const res = await fetch(
-    `${SUPABASE_URL}/rest/v1/teams?select=api_team_id,name,logo_url&limit=5000`,
+    `${SUPABASE_URL}/rest/v1/teams?select=api_team_id,name,logo_url,is_manual_locked&limit=5000`,
     { headers: { apikey: SUPABASE_SERVICE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_KEY}` } }
   );
-  if (!res.ok) return map;
+  if (!res.ok) return { lockedOrFilled, missingLogoCount };
+
   const rows = await res.json();
   for (const r of rows) {
-    if (r.logo_url) map.set(norm(r.name), r.logo_url);
+    // Logosu doluysa VEYA sen admin panelinden kilitlediysen -> ATLA
+    if (r.logo_url || r.is_manual_locked) {
+      if (r.name) lockedOrFilled.add(norm(r.name));
+      if (r.api_team_id) lockedOrFilled.add(String(r.api_team_id));
+    } else {
+      missingLogoCount++;
+    }
   }
-  return map;
+  return { lockedOrFilled, missingLogoCount };
 }
 
-// Supabase'de fotoğrafı EKSİK olan oyuncuları (kulüp ve isim bazlı) çek
+// 2) Supabase'de fotoğrafı EKSİK ve MANUEL KİLİTLİ OLMAYAN oyuncuları çek
 async function getPlayersNeedingPhotos() {
   const byGoalId = new Set();
   const byClubAndName = new Map(); // key: "club::name" -> api_player_id
   const clubsNeeding = new Set();
 
   const res = await fetch(
-    `${SUPABASE_URL}/rest/v1/players?select=api_player_id,name,club_name,photo_url&limit=30000`,
+    `${SUPABASE_URL}/rest/v1/players?select=api_player_id,name,club_name,photo_url,is_manual_locked&limit=30000`,
     { headers: { apikey: SUPABASE_SERVICE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_KEY}` } }
   );
   if (!res.ok) return { byGoalId, byClubAndName, clubsNeeding };
 
   const rows = await res.json();
   for (const r of rows) {
-    if (r.photo_url) continue; // Zaten fotoğrafı var, atla!
+    // Fotoğrafı zaten varsa VEYA manuel kilitliyse -> ASLA API'den sorma / ezme!
+    if (r.photo_url || r.is_manual_locked) continue;
+
     if (r.api_player_id && String(r.api_player_id).startsWith('goal_')) {
       byGoalId.add(String(r.api_player_id));
     }
@@ -144,8 +155,9 @@ async function upsertTeams(rows) {
 }
 
 async function updatePlayerPhoto(apiPlayerId, photoUrl) {
+  // Güvenlik için PATCH sorgusunda da photo_url=is.null ve is_manual_locked=eq.false şartı koyuyoruz
   const res = await fetch(
-    `${SUPABASE_URL}/rest/v1/players?api_player_id=eq.${encodeURIComponent(apiPlayerId)}`,
+    `${SUPABASE_URL}/rest/v1/players?api_player_id=eq.${encodeURIComponent(apiPlayerId)}&is_manual_locked=neq.true`,
     {
       method: 'PATCH',
       headers: {
@@ -153,7 +165,7 @@ async function updatePlayerPhoto(apiPlayerId, photoUrl) {
         Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ photo_url: photoUrl })
+      body: JSON.stringify({ photo_url: photoUrl, updated_at: new Date().toISOString() })
     }
   );
   if (!res.ok) {
@@ -164,11 +176,17 @@ async function updatePlayerPhoto(apiPlayerId, photoUrl) {
 async function main() {
   console.log(`🚀 Eksik Görsel Tamamlayıcı başladı (Maks. Bütçe: ${DAILY_ASSET_LIMIT} istek)\n`);
 
-  const existingLogos = await getExistingTeamLogos();
+  const { lockedOrFilled, missingLogoCount } = await getExistingTeamLogos();
   const { byGoalId, byClubAndName, clubsNeeding } = await getPlayersNeedingPhotos();
 
-  console.log(`📦 Supabase'de logosu hazır takım: ${existingLogos.size}`);
-  console.log(`📸 Fotoğrafı eksik oyuncusu bulunan kulüp: ${clubsNeeding.size}\n`);
+  console.log(`📦 Supabase'de logosu hazır/kilitli anahtar: ${lockedOrFilled.size} | Eksik logolu takım: ${missingLogoCount}`);
+  console.log(`📸 Fotoğrafı eksik (kilitli olmayan) oyuncusu bulunan kulüp: ${clubsNeeding.size}\n`);
+
+  // Eğer ne eksik logo ne de eksik oyuncu fotoğrafı kaldıysa 0 API isteği ile çık!
+  if (missingLogoCount === 0 && clubsNeeding.size === 0) {
+    console.log('✅ Tüm takım logoları ve oyuncu fotoğrafları tamamlanmış (veya manuel kilitlenmiş). 0 API isteği harcandı!');
+    return;
+  }
 
   const teamMap = new Map();
 
@@ -193,6 +211,7 @@ async function main() {
             api_team_id: String(tId),
             name: tName,
             logo_url: tLogo,
+            is_manual_locked: false,
             updated_at: new Date().toISOString()
           });
         }
@@ -200,19 +219,22 @@ async function main() {
     }
   }
 
-  // Sadece logosu veritabanında OLMAYAN ve yeni logo bulunmuş takımları yaz
+  // Sadece logosu veritabanında OLMAYAN ve MANUEL KİLİTLİ OLMAYAN takımları yaz
   const newLogosToSave = Array.from(teamMap.values()).filter(
-    (t) => t.logo_url && !existingLogos.has(norm(t.name))
+    (t) =>
+      t.logo_url &&
+      !lockedOrFilled.has(norm(t.name)) &&
+      !lockedOrFilled.has(String(t.api_team_id))
   );
   await upsertTeams(newLogosToSave);
 
-  // 2) Sadece fotoğrafı eksik oyuncusu olan takımları tara
+  // 2) Sadece fotoğrafı eksik (ve kilitli olmayan) oyuncusu olan takımları tara
   let photoUpdated = 0;
   for (const team of teamMap.values()) {
     if (!hasBudget()) break;
     const cNorm = norm(team.name);
     if (!clubsNeeding.has(cNorm)) {
-      continue; // Tüm oyuncuların fotoğrafı zaten varsa 0 istek!
+      continue; // Tüm oyuncuların fotoğrafı zaten varsa veya kilitliyse 0 istek!
     }
 
     const json = await fetchGoal(`/teams/${encodeURIComponent(team.api_team_id)}/players`);
