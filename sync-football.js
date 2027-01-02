@@ -4,7 +4,7 @@
 // Football-Data (12 Büyük Lig - Dinamik 9 istek/dk kurgusu AYNEN KORUNUR)
 // + GOAL API (1000 günlük limit, tek havuzlu kota, logo + foto + oyuncu bilgileri)
 // + Otomatik (Ocak-Şubat, Haziran-Eylül) & Manuel (ENABLE_SQUAD_SYNC=true) Kadro Senkronizasyonu
-// + is_manual_locked + manual_fields KORUMASI (Panelden elle düzenlenen oyunculara/alanlara Render dokunmaz)
+// + is_manual_locked + manual_fields KORUMASI (Panelden elle düzenlenen oyunculara/takımlara Render dokunmaz)
 // + standings_overrides OFFSET KORUMASI (Puan durumu düzeltmeleri her API güncellemesinin üstüne eklenir)
 
 const http = require('http');
@@ -297,7 +297,7 @@ async function loadExistingTeamLogos() {
   const logoSet = new Set();
   try {
     const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/teams?logo_url=not.is.null&select=api_team_id,name&limit=5000`,
+      `${SUPABASE_URL}/rest/v1/teams?select=api_team_id,name,logo_url,is_manual_locked&limit=5000`,
       {
         headers: {
           'apikey': SUPABASE_SERVICE_KEY,
@@ -310,8 +310,11 @@ async function loadExistingTeamLogos() {
     const data = await res.json();
     if (Array.isArray(data)) {
       for (const r of data) {
-        if (r.api_team_id) logoSet.add(String(r.api_team_id));
-        if (r.name) logoSet.add(norm(r.name));
+        // Logosu zaten varsa VEYA admin panelinden manuel kilitlendiyse -> bir daha API'den yazma/ezme!
+        if (r.logo_url || r.is_manual_locked === true) {
+          if (r.api_team_id) logoSet.add(String(r.api_team_id));
+          if (r.name) logoSet.add(norm(r.name));
+        }
       }
     }
   } catch (err) {
@@ -642,6 +645,7 @@ async function syncGoalLeagueStandings(leagueObj, existingLogos) {
             api_team_id: String(tId),
             name: tName,
             logo_url: tLogo,
+            is_manual_locked: false,
             updated_at: new Date().toISOString()
           });
           existingLogos.add(String(tId));
@@ -912,7 +916,7 @@ async function startAdaptiveSync() {
   console.log(`🚀 FootMetrics Akıllı Senkronizasyon başlatıldı... (Goal API Günlük Limit: ${GOAL_DAILY_LIMIT} | Bugün Başlangıç: ${goalRequestsToday} | Manuel Kadro Sync: ${MANUAL_SQUAD_SYNC ? 'AÇIK' : 'KAPALI'})`);
   await loadFixturesFromSupabase();
   const existingLogos = await loadExistingTeamLogos();
-  console.log(`🛡️ Supabase'de logosu hazır takım/anahtar sayısı: ${existingLogos.size}`);
+  console.log(`🛡️ Supabase'de logosu hazır/kilitli takım anahtar sayısı: ${existingLogos.size}`);
 
   while (true) {
     const now = Date.now();
