@@ -4,6 +4,7 @@
 // Football-Data (12 Büyük Lig - Dinamik 9 istek/dk kurgusu AYNEN KORUNUR)
 // + GOAL API (1000 günlük limit, tek havuzlu kota, logo + foto + oyuncu bilgileri)
 // + Otomatik (Ocak-Şubat, Haziran-Eylül) & Manuel (ENABLE_SQUAD_SYNC=true) Kadro Senkronizasyonu
+// + is_manual_locked KORUMASI (Panelden elle düzenlenen oyunculara Render hiç dokunmaz)
 
 const http = require('http');
 const crypto = require('crypto');
@@ -345,9 +346,10 @@ async function upsertTeams(rows) {
 async function loadExistingPlayersMap() {
   const byGoalId = new Map();
   const byClubAndName = new Map();
+  const lockedIds = new Set();
   try {
     const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/players?select=api_player_id,name,club_name,photo_url,position,birth_date,nationality&limit=30000`,
+      `${SUPABASE_URL}/rest/v1/players?select=api_player_id,name,club_name,photo_url,position,birth_date,nationality,is_manual_locked&limit=35000`,
       {
         headers: {
           'apikey': SUPABASE_SERVICE_KEY,
@@ -356,11 +358,14 @@ async function loadExistingPlayersMap() {
         signal: AbortSignal.timeout(20000)
       }
     );
-    if (!res.ok) return { byGoalId, byClubAndName };
+    if (!res.ok) return { byGoalId, byClubAndName, lockedIds };
     const rows = await res.json();
     if (Array.isArray(rows)) {
       for (const r of rows) {
         const idStr = String(r.api_player_id);
+        if (r.is_manual_locked === true) {
+          lockedIds.add(idStr);
+        }
         if (idStr.startsWith('goal_')) byGoalId.set(idStr, r);
         if (r.club_name && r.name) {
           byClubAndName.set(`${norm(r.club_name)}::${norm(r.name)}`, r);
@@ -370,7 +375,7 @@ async function loadExistingPlayersMap() {
   } catch (err) {
     console.error('Supabase mevcut oyuncu okuma hatası:', err.message);
   }
-  return { byGoalId, byClubAndName };
+  return { byGoalId, byClubAndName, lockedIds };
 }
 
 async function upsertStandings(rows) {
@@ -669,7 +674,9 @@ async function syncAllSquadsOnceDaily() {
   if (!shouldSyncSquadsToday() || lastSquadSyncDate === todayStr) return;
 
   console.log(`\n👥 [${todayStr}] (Transfer Modu) Günlük kadro/oyuncu senkronizasyonu başlıyor...`);
+  const { lockedIds } = await loadExistingPlayersMap();
   const playerMap = new Map();
+  let skippedLocked = 0;
 
   for (const l of LEAGUES) {
     const teamData = await fetchFD(`/competitions/${l.code}/teams`);
@@ -679,6 +686,11 @@ async function syncAllSquadsOnceDaily() {
         if (!Array.isArray(team.squad)) continue;
         for (const p of team.squad) {
           const strId = String(p.id);
+          // Kilitli (elle düzenlenmiş) oyunculara dokunma
+          if (lockedIds.has(strId)) {
+            skippedLocked++;
+            continue;
+          }
           if (NATIONAL_CODES.has(l.code) && playerMap.has(strId)) continue;
           playerMap.set(strId, {
             api_player_id: strId,
@@ -697,6 +709,10 @@ async function syncAllSquadsOnceDaily() {
       console.log(`   - ${l.name}: ${count} oyuncu.`);
     }
     await sleep(MIN_DELAY_MS);
+  }
+
+  if (skippedLocked > 0) {
+    console.log(`🔒 [Football-Data] ${skippedLocked} manuel kilitli oyuncu atlandı (üzerine yazılmadı).`);
   }
 
   const allPlayers = Array.from(playerMap.values());
@@ -733,11 +749,12 @@ async function syncGoalAssetsAndPlayersWithRemainingQuota() {
 
   if (!allTeams.length) return;
 
-  const { byGoalId, byClubAndName } = await loadExistingPlayersMap();
+  const { byGoalId, byClubAndName, lockedIds } = await loadExistingPlayersMap();
   console.log(`\n🌍📸 [${todayStr}] [GOAL API] Kalan kota (${GOAL_DAILY_LIMIT - goalRequestsToday}/${GOAL_DAILY_LIMIT}) ile ${allTeams.length} taranmamış kulüpte foto+bilgi tamamlanıyor...`);
 
   const playersToUpsert = [];
   let scannedTeams = 0;
+  let skippedLocked = 0;
 
   for (const { teamId, teamName, leagueName } of allTeams) {
     if (!canUseGoalApi(reserve)) {
@@ -761,6 +778,12 @@ async function syncGoalAssetsAndPlayersWithRemainingQuota() {
       const pName = String(p.name || p.fullName).trim();
       const existing = byGoalId.get(apiId) || byClubAndName.get(`${norm(teamName)}::${norm(pName)}`);
 
+      // Kilitli (panelden elle düzenlenmiş) oyuncuya hiç dokunma
+      if (existing?.is_manual_locked === true || lockedIds.has(apiId) || (existing && lockedIds.has(String(existing.api_player_id)))) {
+        skippedLocked++;
+        continue;
+      }
+
       const incomingPos = normalizePosition(p.position || p.role);
       const incomingBirth = p.dateOfBirth || p.birthDate || null;
       const incomingNat = p.nationality || p.country || null;
@@ -781,6 +804,10 @@ async function syncGoalAssetsAndPlayersWithRemainingQuota() {
     }
 
     await sleep(6500);
+  }
+
+  if (skippedLocked > 0) {
+    console.log(`🔒 [GOAL API] ${skippedLocked} manuel kilitli oyuncu atlandı (üzerine yazılmadı).`);
   }
 
   const chunkSize = 500;
